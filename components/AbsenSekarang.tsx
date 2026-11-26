@@ -34,6 +34,18 @@ const PHOTO_MAX_AGE_MS = 3 * 60 * 1000
 const GPS_GOOD_ACCURACY_M = 15
 const GPS_SAMPLE_MS = 8000
 
+// Gagal radius dihitung per (karyawan, tanggal, masuk/pulang) di sessionStorage supaya tetap
+// teringat setelah halaman di-refresh: gagal ke-1 -> tombol Refresh, gagal lagi -> Absen Darurat.
+function gpsFailKey(employeeId: string, action: 'in' | 'out') {
+  return `absen-gps-fail:${employeeId}:${serverTodayStr()}:${action}`
+}
+function readGpsFails(key: string): number {
+  try { return Number(sessionStorage.getItem(key) || 0) } catch { return 0 }
+}
+function writeGpsFails(key: string, n: number) {
+  try { sessionStorage.setItem(key, String(n)) } catch { /* private mode dll -- pakai hitungan di memori */ }
+}
+
 // Tanggal 1 bulan berjalan menurut jam server (WIB) -- untuk kalender tukar libur.
 function serverMonthStart(): Date {
   const [y, m] = serverTodayStr().split('-').map(Number)
@@ -102,7 +114,13 @@ export default function AbsenSekarang({ employeeId, employeeName, onDone, mode =
   const needsGps = mode === 'gps' || (geoTarget?.latitude != null && geoTarget?.longitude != null)
 
   const [step, setStep] = useState<Step>('idle')
-  const [geo, setGeo] = useState<{ lat: number; lng: number; distance: number; accuracy: number; radius: number; branchName: string } | null>(null)
+  const [geo, setGeo] = useState<{ lat: number; lng: number; distance: number; accuracy: number; radius: number; branchName: string; emergency: boolean } | null>(null)
+  // Terdeteksi di luar radius: 'refresh' = gagal pertama (tawarkan muat ulang halaman),
+  // 'emergency' = masih gagal setelah refresh (tawarkan Absen Darurat, ditandai untuk dicek HR).
+  const [gpsFail, setGpsFail] = useState<{ stage: 'refresh' | 'emergency'; text: string; pending?: { lat: number; lng: number; distance: number; accuracy: number; radius: number; branchName: string } } | null>(null)
+  // Cadangan kalau sessionStorage tidak bisa dipakai (hitungan hilang saat refresh) -- jangan
+  // sampai karyawan terjebak di tombol Refresh terus.
+  const gpsFailMemRef = useRef(0)
   const [capturedBlob, setCapturedBlob] = useState<Blob | null>(null)
   const [capturedUrl, setCapturedUrl] = useState<string | null>(null)
   // Video kamera butuh waktu singkat sebelum videoWidth/videoHeight benar-benar terisi
@@ -229,6 +247,7 @@ export default function AbsenSekarang({ employeeId, employeeName, onDone, mode =
       }
     }
     // Reset dari aksi sebelumnya (absen masuk & pulang dicek independen — lihat isBranchMismatch).
+    setGpsFail(null)
     setIsPerbantuanAction(false)
     setBranchShifts([])
     setStep('confirm-action')
@@ -299,12 +318,38 @@ export default function AbsenSekarang({ employeeId, employeeName, onDone, mode =
     const distance = distanceMeters(pos.coords.latitude, pos.coords.longitude, target.latitude!, target.longitude!)
     const radius = target.checkin_radius_meters || 150
     const accuracy = Math.round(pos.coords.accuracy)
+    const action: 'in' | 'out' = today?.check_in && !today?.check_out ? 'out' : 'in'
+    const failKey = gpsFailKey(employeeId, action)
     if (distance > radius) {
-      showMessage('error', `Anda berada ${Math.round(distance)}m dari ${target.name} — maksimal ${radius}m untuk bisa absen (akurasi GPS ±${accuracy}m). Kalau Anda sudah di dalam toko, coba dekat pintu/jendela lalu ulangi.`)
+      const fails = Math.max(readGpsFails(failKey), gpsFailMemRef.current) + 1
+      gpsFailMemRef.current = fails
+      writeGpsFails(failKey, fails)
+      const base = `Terdeteksi ${Math.round(distance)}m dari ${target.name} — maksimal ${radius}m (akurasi GPS ±${accuracy}m).`
+      setGpsFail(fails <= 1
+        ? { stage: 'refresh', text: `${base} Kalau Anda sudah di dalam toko, tekan Refresh lalu coba absen lagi (dekat pintu/jendela lebih baik).` }
+        : { stage: 'emergency', text: `${base} Masih terdeteksi di luar radius setelah refresh. Kalau Anda BENAR-BENAR sudah di toko, pakai Absen Darurat — foto & lokasi Anda akan dicek HR.`,
+            pending: { lat: pos.coords.latitude, lng: pos.coords.longitude, distance, accuracy, radius, branchName: target.name } })
       setStep('idle')
       return
     }
-    setGeo({ lat: pos.coords.latitude, lng: pos.coords.longitude, distance, accuracy, radius, branchName: target.name })
+    writeGpsFails(failKey, 0)
+    gpsFailMemRef.current = 0
+    setGpsFail(null)
+    setGeo({ lat: pos.coords.latitude, lng: pos.coords.longitude, distance, accuracy, radius, branchName: target.name, emergency: false })
+    await openCamera()
+  }
+
+  function refreshForGps() {
+    window.location.reload()
+  }
+
+  // Absen Darurat: pakai bacaan GPS terakhir (di luar radius) apa adanya -- koordinat & jarak
+  // aslinya tetap tersimpan, ditandai check_*_gps_emergency supaya muncul di rekap untuk dicek HR.
+  async function useEmergencyCheckin() {
+    const p = gpsFail?.pending
+    if (!p) return
+    setGpsFail(null)
+    setGeo({ ...p, emergency: true })
     await openCamera()
   }
 
@@ -366,7 +411,7 @@ export default function AbsenSekarang({ employeeId, employeeName, onDone, mode =
     const now = serverNow()
     const label1 = employeeName
     const label2 = `${now.toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'Asia/Jakarta' })} ${now.toLocaleTimeString('id-ID', { timeZone: 'Asia/Jakarta' })} WIB`
-    const label3 = geo ? `📍 ${Math.round(geo.distance)}m dari ${geo.branchName} (±${geo.accuracy}m)` : `QR Absen — ${(mode === 'qr' ? qrBranchName : branch?.name) ?? 'cabang'}`
+    const label3 = geo ? `📍 ${Math.round(geo.distance)}m dari ${geo.branchName} (±${geo.accuracy}m)${geo.emergency ? ' — ABSEN DARURAT' : ''}` :`QR Absen — ${(mode === 'qr' ? qrBranchName : branch?.name) ?? 'cabang'}`
     const label4 = geo ? `${geo.lat.toFixed(6)}, ${geo.lng.toFixed(6)}` : null
     const fontSize = Math.max(14, Math.round(width / 28))
     const lineCount = label4 ? 4 : 3
@@ -500,6 +545,9 @@ export default function AbsenSekarang({ employeeId, employeeName, onDone, mode =
     if (capturedUrl) URL.revokeObjectURL(capturedUrl)
     setCapturedUrl(null)
     setIsFlipped(false)
+    // Absen darurat: lokasi sudah dipilih sadar di luar radius -- cukup buka kamera lagi, jangan
+    // ulang cek GPS (bakal gagal lagi dan memutar ulang alur Refresh/Darurat).
+    if (geo?.emergency) { openCamera(); return }
     proceedToGeoCheckin()
   }
 
@@ -637,7 +685,7 @@ export default function AbsenSekarang({ employeeId, employeeName, onDone, mode =
     // Selalu diisi (bukan cuma saat mismatch) supaya konsisten & gampang direkap nanti.
     const eventBranchId = mode === 'qr' ? (qrBranchId ?? branch?.id ?? null) : (branch?.id ?? null)
     const perbantuanSuffix = isPerbantuanAction && qrBranchName ? ` (Perbantuan di ${qrBranchName})` : ''
-    const geoSuffix = geo ? ` 📍 ${Math.round(geo.distance)} m dari ${geo.branchName}.` : ''
+    const geoSuffix = geo ? ` 📍 ${Math.round(geo.distance)} m dari ${geo.branchName}.${geo.emergency ? ' Tercatat sebagai ABSEN DARURAT — foto akan dicek HR.' : ''}` : ''
 
     if (isCheckOut && today) {
       // LEMBUR selalu ikut jadwal kerja KARYAWAN SENDIRI — termasuk saat perbantuan di cabang
@@ -665,6 +713,7 @@ export default function AbsenSekarang({ employeeId, employeeName, onDone, mode =
         check_out_lng: geo?.lng ?? null,
         check_out_distance_m: geo ? Math.round(geo.distance) : null,
         check_out_branch_id: eventBranchId,
+        check_out_gps_emergency: !!geo?.emergency,
       }).eq('id', today.id)
       if (error) { showMessage('error', 'Gagal mencatat absen pulang: ' + error.message); setStep('preview'); return }
       showMessage('success', `Absen pulang tercatat jam ${now.toLocaleTimeString('id-ID', { timeZone: 'Asia/Jakarta' })}.${geoSuffix}${perbantuanSuffix}`)
@@ -687,6 +736,7 @@ export default function AbsenSekarang({ employeeId, employeeName, onDone, mode =
         check_in_lng: geo?.lng ?? null,
         check_in_distance_m: geo ? Math.round(geo.distance) : null,
         check_in_branch_id: eventBranchId,
+        check_in_gps_emergency: !!geo?.emergency,
       })
       if (error) { showMessage('error', 'Gagal mencatat absen masuk: ' + error.message); setStep('preview'); return }
       const jamStr = now.toLocaleTimeString('id-ID', { timeZone: 'Asia/Jakarta' })
@@ -753,7 +803,17 @@ export default function AbsenSekarang({ employeeId, employeeName, onDone, mode =
   const calCells: (number | null)[] = [...Array(firstWeekday).fill(null), ...Array.from({ length: daysInMonth }, (_, i) => i + 1)]
   // Kotak "lokasi terverifikasi" di layar kamera & pratinjau: jarak ke toko dibanding batas
   // radius, plus bar visual -- supaya karyawan tahu posisinya aman sebelum kirim absen.
-  const locationBadge = geo && (
+  const locationBadge = geo && (geo.emergency ? (
+    <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2">
+      <div className="flex items-center justify-between text-sm">
+        <span className="font-semibold text-amber-800">🚨 Absen Darurat</span>
+        <span className="text-xs text-amber-700">akurasi GPS ±{geo.accuracy} m</span>
+      </div>
+      <p className="text-xs text-amber-800 mt-0.5">
+        Terdeteksi <strong>{Math.round(geo.distance)} m</strong> dari {geo.branchName} (batas {geo.radius} m). Pastikan wajah & suasana toko terlihat jelas di foto — HR akan mengecek.
+      </p>
+    </div>
+  ) : (
     <div className="rounded-lg border border-green-200 bg-green-50 px-3 py-2">
       <div className="flex items-center justify-between text-sm">
         <span className="font-semibold text-green-800">📍 Lokasi terverifikasi</span>
@@ -766,7 +826,7 @@ export default function AbsenSekarang({ employeeId, employeeName, onDone, mode =
         <div className="h-full rounded-full bg-green-500" style={{ width: `${Math.min(100, Math.max(4, (geo.distance / geo.radius) * 100))}%` }} />
       </div>
     </div>
-  )
+  ))
 
   const now0 = serverMonthStart()
   const atOrBeforeCurrentMonth = calYear < now0.getFullYear() || (calYear === now0.getFullYear() && calMonthIdx <= now0.getMonth())
@@ -836,7 +896,23 @@ export default function AbsenSekarang({ employeeId, employeeName, onDone, mode =
         </p>
       )}
 
-      {step === 'idle' && nextAction && (
+      {step === 'idle' && nextAction && gpsFail && (
+        <div className={`p-3 mb-3 rounded-lg border text-sm ${gpsFail.stage === 'refresh' ? 'bg-red-50 border-red-200 text-red-700' : 'bg-amber-50 border-amber-300 text-amber-800'}`}>
+          <p>{gpsFail.text}</p>
+          {gpsFail.stage === 'refresh' ? (
+            <button onClick={refreshForGps}
+              className="mt-2 w-full py-2.5 bg-red-600 hover:bg-red-700 text-white rounded-lg text-sm font-semibold transition">
+              🔄 Refresh
+            </button>
+          ) : (
+            <button onClick={useEmergencyCheckin}
+              className="mt-2 w-full py-2.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-sm font-semibold transition">
+              🚨 Absen Darurat
+            </button>
+          )}
+        </div>
+      )}
+      {step === 'idle' && nextAction && gpsFail?.stage !== 'refresh' && (
         <button onClick={askConfirmAction}
           className="w-full py-3 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-lg shadow-sm transition">
           {nextAction === 'in' ? '📸 Absen Masuk' : '📸 Absen Pulang'}

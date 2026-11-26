@@ -53,6 +53,8 @@ type Attendance = {
   source: string; check_in_photo_url: string | null; check_out_photo_url: string | null
   check_in_lat: number | null; check_in_lng: number | null; check_in_distance_m: number | null
   check_out_lat: number | null; check_out_lng: number | null; check_out_distance_m: number | null
+  // Absen Darurat GPS (migr 124): absen di luar radius setelah refresh -- foto wajib dicek HR.
+  check_in_gps_emergency: boolean; check_out_gps_emergency: boolean
   employees: { full_name: string; branch_id: string; department_id: string; custom_check_in_time: string | null; custom_check_out_time: string | null; late_penalty_applicable: boolean; branches: { name: string }; departments: { name: string } }
 }
 
@@ -391,7 +393,7 @@ export default function RekapAbsensiPage() {
     }
 
     let q = supabase.from('attendances')
-      .select('id,date,check_in,check_out,late_minutes,overtime_hours,status,notes,source,check_in_photo_url,check_out_photo_url,check_in_lat,check_in_lng,check_in_distance_m,check_out_lat,check_out_lng,check_out_distance_m,employees!inner(full_name,branch_id,department_id,custom_check_in_time,custom_check_out_time,late_penalty_applicable,branches(name),departments(name))')
+      .select('id,date,check_in,check_out,late_minutes,overtime_hours,status,notes,source,check_in_photo_url,check_out_photo_url,check_in_lat,check_in_lng,check_in_distance_m,check_out_lat,check_out_lng,check_out_distance_m,check_in_gps_emergency,check_out_gps_emergency,employees!inner(full_name,branch_id,department_id,custom_check_in_time,custom_check_out_time,late_penalty_applicable,branches(name),departments(name))')
       .order('date', { ascending: true })
     if (periodFrom) q = q.gte('date', periodFrom).lte('date', periodTo)
     if (filterBranch) q = q.eq('employees.branch_id', filterBranch)
@@ -1236,11 +1238,25 @@ export default function RekapAbsensiPage() {
                           {fmtTs(att.check_in)}
                           {att.check_in_photo_url && <button type="button" onClick={() => openLightbox(att.check_in_photo_url!, 'Foto absen masuk')} className="ml-1 text-slate-400 hover:text-blue-600" title="Lihat foto absen masuk">📷</button>}
                           <MapPin lat={att.check_in_lat} lng={att.check_in_lng} distance={att.check_in_distance_m} label="absen masuk" />
+                          {att.check_in_gps_emergency && (
+                            <button type="button" onClick={() => att.check_in_photo_url && openLightbox(att.check_in_photo_url, `Absen DARURAT masuk — ${att.check_in_distance_m ?? '?'} m dari cabang`)}
+                              className="mt-1 block mx-auto px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-800 text-[10px] font-semibold hover:bg-amber-200"
+                              title={`Absen darurat: terdeteksi ${att.check_in_distance_m ?? '?'} m dari cabang (di luar radius). Klik untuk cek foto.`}>
+                              🚨 Darurat · cek foto
+                            </button>
+                          )}
                         </td>
                         <td className="px-4 py-3 text-sm text-center font-medium text-blue-600">
                           {fmtTs(att.check_out)}
                           {att.check_out_photo_url && <button type="button" onClick={() => openLightbox(att.check_out_photo_url!, 'Foto absen pulang')} className="ml-1 text-slate-400 hover:text-blue-600" title="Lihat foto absen pulang">📷</button>}
                           <MapPin lat={att.check_out_lat} lng={att.check_out_lng} distance={att.check_out_distance_m} label="absen pulang" />
+                          {att.check_out_gps_emergency && (
+                            <button type="button" onClick={() => att.check_out_photo_url && openLightbox(att.check_out_photo_url, `Absen DARURAT pulang — ${att.check_out_distance_m ?? '?'} m dari cabang`)}
+                              className="mt-1 block mx-auto px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-800 text-[10px] font-semibold hover:bg-amber-200"
+                              title={`Absen darurat: terdeteksi ${att.check_out_distance_m ?? '?'} m dari cabang (di luar radius). Klik untuk cek foto.`}>
+                              🚨 Darurat · cek foto
+                            </button>
+                          )}
                         </td>
                         <td className="px-4 py-3 text-center">
                           {att.late_minutes > 0 ? <span className="bg-red-50 text-red-700 px-2 py-0.5 rounded text-xs font-semibold">{att.late_minutes} mnt</span> : <span className="text-slate-300 text-xs">-</span>}
@@ -1333,11 +1349,25 @@ export default function RekapAbsensiPage() {
                           {fmtTs(att.check_in)}
                           {att.check_in_photo_url && <button type="button" onClick={() => openLightbox(att.check_in_photo_url!, 'Foto absen masuk')} className="ml-1 text-slate-400 hover:text-blue-600" title="Lihat foto absen masuk">📷</button>}
                           <MapPin lat={att.check_in_lat} lng={att.check_in_lng} distance={att.check_in_distance_m} label="absen masuk" />
+                          {att.check_in_gps_emergency && (
+                            <button type="button" onClick={() => att.check_in_photo_url && openLightbox(att.check_in_photo_url, `Absen DARURAT masuk — ${att.check_in_distance_m ?? '?'} m dari cabang`)}
+                              className="mt-1 block mx-auto px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-800 text-[10px] font-semibold hover:bg-amber-200"
+                              title={`Absen darurat: terdeteksi ${att.check_in_distance_m ?? '?'} m dari cabang (di luar radius). Klik untuk cek foto.`}>
+                              🚨 Darurat · cek foto
+                            </button>
+                          )}
                         </td>
                         <td className="px-4 py-3 text-sm text-center font-medium text-blue-600">
                           {fmtTs(att.check_out)}
                           {att.check_out_photo_url && <button type="button" onClick={() => openLightbox(att.check_out_photo_url!, 'Foto absen pulang')} className="ml-1 text-slate-400 hover:text-blue-600" title="Lihat foto absen pulang">📷</button>}
                           <MapPin lat={att.check_out_lat} lng={att.check_out_lng} distance={att.check_out_distance_m} label="absen pulang" />
+                          {att.check_out_gps_emergency && (
+                            <button type="button" onClick={() => att.check_out_photo_url && openLightbox(att.check_out_photo_url, `Absen DARURAT pulang — ${att.check_out_distance_m ?? '?'} m dari cabang`)}
+                              className="mt-1 block mx-auto px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-800 text-[10px] font-semibold hover:bg-amber-200"
+                              title={`Absen darurat: terdeteksi ${att.check_out_distance_m ?? '?'} m dari cabang (di luar radius). Klik untuk cek foto.`}>
+                              🚨 Darurat · cek foto
+                            </button>
+                          )}
                         </td>
                         <td className="px-4 py-3 text-center">
                           {att.late_minutes > 0 ? <span className="bg-red-50 text-red-700 px-2 py-0.5 rounded text-xs font-semibold">{att.late_minutes} mnt</span> : <span className="text-slate-300 text-xs">-</span>}
