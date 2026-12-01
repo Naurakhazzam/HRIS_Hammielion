@@ -2583,11 +2583,25 @@ Ditemukan saat memeriksa struktur database untuk dokumen v3. Policy `users_updat
 - Toleransi sekarang berlaku untuk **semua sumber absen** (qr, fingerprint, manual), bukan cuma QR. `chargeableLateMinutes`/`isLateTolerated` tidak lagi memeriksa `source`.
 - Tidak mengubah apa yang ditampilkan ke karyawan (tetap tidak diumumkan nominal ambangnya).
 
-**Catatan:** perlu dicek konsistensi dengan `lib/payrollRules.ts` / `docs/ATURAN-PENGGAJIAN.md` (migrasi 109, 118) yang baru ditarik dari `origin/main` saat merge ini — ada kemungkinan ambang toleransi sudah dipindah ke sana sebagai aturan terpusat, bukan konstanta di `lib/lateTolerance.ts`.
+**Catatan:** dicek konsistensi dengan `lib/payrollRules.ts` / `docs/ATURAN-PENGGAJIAN.md` (migrasi 109, 118) setelah merge — ambang toleransi memang masih di `lib/lateTolerance.ts` (bukan `payroll_rules`), sudah dikonfirmasi lewat `docs/ATURAN-PENGGAJIAN.md`. KPI "Tepat Waktu" (`get_employee_attendance_kpi`, migrasi 109) belum ikut disamakan -- masih hardcode 5 menit & khusus QR.
 
 | File | Perubahan |
 |---|---|
 | `lib/lateTolerance.ts` | `QR_LATE_TOLERANCE_MINUTES` (5, khusus qr) → `LATE_TOLERANCE_MINUTES` (10, semua sumber) |
+
+---
+
+### 158. Ralat Toleransi Telat jadi 15 Menit + Aktifkan Potongan Telat Dicky
+
+**Perubahan (keputusan Owner, 1 Desember 2026, sesi yang sama dengan #157):**
+- Ambang toleransi telat diralat dari 10 menit → **15 menit**, tetap berlaku semua orang & semua sumber absen.
+- **Dickyi Wisnu Setiawan**: `employees.late_penalty_applicable` diaktifkan (sebelumnya `false`, tidak tercatat alasannya, tidak pernah kena potongan telat sama sekali). Mulai sekarang dan ke depan, telatnya ikut dipotong seperti karyawan lain.
+- Slip draft periode November 2026 (26 Okt–25 Nov) yang sudah dibuat dihitung ulang (potongan telat & total) mengikuti aturan baru ini.
+
+| File | Perubahan |
+|---|---|
+| `lib/lateTolerance.ts` | `LATE_TOLERANCE_MINUTES`: 10 → 15 |
+| `employees` (data) | `late_penalty_applicable` Dickyi Wisnu Setiawan: false → true |
 
 ---
 

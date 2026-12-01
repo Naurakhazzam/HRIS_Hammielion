@@ -88,11 +88,12 @@ Untuk karyawan permanent, periode yang berakhir **mulai 26 Sep 2026**. Angka di 
 ## 4. Telat & lembur
 
 - Telat = menit × tarif universal (`salary_defaults.late_penalty_per_minute`).
-- *(Internal, tidak ditampilkan ke karyawan)* Telat ≤ 10 menit tidak dipotong, berlaku untuk semua
-  orang dan semua sumber absen (QR, fingerprint, manual) -- keputusan Owner, 1 Desember 2026, naik
-  dari 5 menit yang sebelumnya cuma berlaku untuk absen QR. **Belum disamakan** di KPI Tepat Waktu:
-  `get_employee_attendance_kpi` (migrasi 109) masih hardcode 5 menit & khusus QR langsung di SQL,
-  belum dipindah ke satu sumber yang sama dengan `lib/lateTolerance.ts`.
+- *(Internal, tidak ditampilkan ke karyawan)* Telat ≤ 15 menit tidak dipotong, berlaku untuk semua
+  orang dan semua sumber absen (QR, fingerprint, manual) -- keputusan Owner, 1 Desember 2026 (naik
+  dari 5 menit QR-saja → 10 menit semua sumber → 15 menit semua sumber, dalam sesi yang sama).
+  **Belum disamakan** di KPI Tepat Waktu: `get_employee_attendance_kpi` (migrasi 109) masih hardcode
+  5 menit & khusus QR langsung di SQL, belum dipindah ke satu sumber yang sama dengan
+  `lib/lateTolerance.ts`.
 - Klarifikasi telat > 30 menit yang disetujui HR → `late_minutes` hari itu jadi 0 (gaji & KPI).
 - Lembur hanya dari hari yang divalidasi di checklist slip (cocok surat lembur ter-ACC), jam
   dibulatkan ke bawah per jam penuh.
