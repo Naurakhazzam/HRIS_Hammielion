@@ -37,10 +37,24 @@ type DayOffRow = {
 }
 type Employee = { id: string; full_name: string; branch_id: string; department_id: string; join_date: string | null; custom_check_in_time: string | null; custom_check_out_time: string | null }
 type WorkSchedule = { id: string; name: string; check_in_time: string; check_out_time: string; detect_until: string | null; applies_to_dept: string }
+// Titik GPS saat absen QR/HP -- dibuka di Google Maps supaya HR bisa cek lokasi absen sebenarnya.
+function MapPin({ lat, lng, distance, label }: { lat: number | null; lng: number | null; distance: number | null; label: string }) {
+  if (lat == null || lng == null) return null
+  return (
+    <a href={`https://www.google.com/maps?q=${lat},${lng}`} target="_blank" rel="noopener noreferrer"
+      className="ml-1 text-slate-400 hover:text-blue-600"
+      title={`Lihat lokasi ${label} di peta${distance != null ? ` (${Math.round(distance)} m dari cabang)` : ''}`}>📍</a>
+  )
+}
+
 type Attendance = {
   id: string; date: string; check_in: string | null; check_out: string | null
   late_minutes: number; overtime_hours: number; status: string; notes: string | null
   source: string; check_in_photo_url: string | null; check_out_photo_url: string | null
+  check_in_lat: number | null; check_in_lng: number | null; check_in_distance_m: number | null
+  check_out_lat: number | null; check_out_lng: number | null; check_out_distance_m: number | null
+  // Absen Darurat GPS (migr 124): absen di luar radius setelah refresh -- foto wajib dicek HR.
+  check_in_gps_emergency: boolean; check_out_gps_emergency: boolean
   employees: { full_name: string; branch_id: string; department_id: string; custom_check_in_time: string | null; custom_check_out_time: string | null; late_penalty_applicable: boolean; branches: { name: string }; departments: { name: string } }
 }
 
@@ -379,7 +393,7 @@ export default function RekapAbsensiPage() {
     }
 
     let q = supabase.from('attendances')
-      .select('id,date,check_in,check_out,late_minutes,overtime_hours,status,notes,source,check_in_photo_url,check_out_photo_url,employees!inner(full_name,branch_id,department_id,custom_check_in_time,custom_check_out_time,late_penalty_applicable,branches(name),departments(name))')
+      .select('id,date,check_in,check_out,late_minutes,overtime_hours,status,notes,source,check_in_photo_url,check_out_photo_url,check_in_lat,check_in_lng,check_in_distance_m,check_out_lat,check_out_lng,check_out_distance_m,check_in_gps_emergency,check_out_gps_emergency,employees!inner(full_name,branch_id,department_id,custom_check_in_time,custom_check_out_time,late_penalty_applicable,branches(name),departments(name))')
       .order('date', { ascending: true })
     if (periodFrom) q = q.gte('date', periodFrom).lte('date', periodTo)
     if (filterBranch) q = q.eq('employees.branch_id', filterBranch)
@@ -456,6 +470,24 @@ export default function RekapAbsensiPage() {
     }
   }
 
+  // Tandai "Resign" di absensi = karyawan berhenti mulai tanggal itu. Tanggal Terakhir Bekerja
+  // (employees.last_working_date) diisi H-1 dari tanggal resign paling awal, supaya slip gaji
+  // menghitung pro-rata & hari sesudahnya tidak dipotong sebagai tidak hadir (migrasi 112).
+  async function applyResignDates(resignDatesByEmp: Map<string, string[]>): Promise<string | null> {
+    for (const [empId, dates] of resignDatesByEmp) {
+      if (dates.length === 0) continue
+      const first = [...dates].sort()[0]
+      const d = new Date(first + 'T00:00:00'); d.setDate(d.getDate() - 1)
+      const lastWorking = localDateStr(d)
+      const { data: cur } = await supabase.from('employees').select('last_working_date').eq('id', empId).maybeSingle()
+      const existing = (cur as { last_working_date: string | null } | null)?.last_working_date
+      if (existing && existing <= lastWorking) continue
+      const { error } = await supabase.from('employees').update({ last_working_date: lastWorking }).eq('id', empId)
+      if (error) return error.message
+    }
+    return null
+  }
+
   async function handleBulkSave() {
     setBulkSaving(true)
     const items = Array.from(selectedRows.values())
@@ -476,6 +508,12 @@ export default function RekapAbsensiPage() {
       const chunk = upsertData.slice(i, i + 50)
       const { error } = await supabase.from('attendances').upsert(chunk, { onConflict: 'employee_id,date' })
       if (error) { showMsg('error', 'Gagal: ' + error.message); setBulkSaving(false); return }
+    }
+    if (bulkKet === 'resign') {
+      const byEmp = new Map<string, string[]>()
+      items.forEach(it => byEmp.set(it.employeeId, [...(byEmp.get(it.employeeId) ?? []), it.date]))
+      const err = await applyResignDates(byEmp)
+      if (err) { showMsg('error', 'Absen tersimpan, tapi gagal mengisi Tanggal Terakhir Bekerja: ' + err); setBulkSaving(false); return }
     }
 
     showMsg('success', `${items.length} hari berhasil diupdate.`)
@@ -593,8 +631,12 @@ export default function RekapAbsensiPage() {
       { employee_id:absenForm.employee_id, date:absenForm.date, check_in:null, check_out:null, late_minutes:0, overtime_hours:0, status:saveStatus, notes:saveNotes },
       { onConflict:'employee_id,date' }
     )
-    if (error) showMsg('error','Gagal: '+error.message)
-    else { showMsg('success','Keterangan disimpan.'); setAbsenModal(false); fetchAttendances() }
+    if (error) { showMsg('error','Gagal: '+error.message); setAbsenSaving(false); return }
+    if (absenForm.status === 'resign') {
+      const err = await applyResignDates(new Map([[absenForm.employee_id, [absenForm.date]]]))
+      if (err) { showMsg('error', 'Keterangan tersimpan, tapi gagal mengisi Tanggal Terakhir Bekerja: ' + err); setAbsenSaving(false); return }
+    }
+    showMsg('success','Keterangan disimpan.'); setAbsenModal(false); fetchAttendances()
     setAbsenSaving(false)
   }
 
@@ -1195,10 +1237,26 @@ export default function RekapAbsensiPage() {
                         <td className="px-4 py-3 text-sm text-center font-medium text-emerald-600">
                           {fmtTs(att.check_in)}
                           {att.check_in_photo_url && <button type="button" onClick={() => openLightbox(att.check_in_photo_url!, 'Foto absen masuk')} className="ml-1 text-slate-400 hover:text-blue-600" title="Lihat foto absen masuk">📷</button>}
+                          <MapPin lat={att.check_in_lat} lng={att.check_in_lng} distance={att.check_in_distance_m} label="absen masuk" />
+                          {att.check_in_gps_emergency && (
+                            <button type="button" onClick={() => att.check_in_photo_url && openLightbox(att.check_in_photo_url, `Absen DARURAT masuk — ${att.check_in_distance_m ?? '?'} m dari cabang`)}
+                              className="mt-1 block mx-auto px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-800 text-[10px] font-semibold hover:bg-amber-200"
+                              title={`Absen darurat: terdeteksi ${att.check_in_distance_m ?? '?'} m dari cabang (di luar radius). Klik untuk cek foto.`}>
+                              🚨 Darurat · cek foto
+                            </button>
+                          )}
                         </td>
                         <td className="px-4 py-3 text-sm text-center font-medium text-blue-600">
                           {fmtTs(att.check_out)}
                           {att.check_out_photo_url && <button type="button" onClick={() => openLightbox(att.check_out_photo_url!, 'Foto absen pulang')} className="ml-1 text-slate-400 hover:text-blue-600" title="Lihat foto absen pulang">📷</button>}
+                          <MapPin lat={att.check_out_lat} lng={att.check_out_lng} distance={att.check_out_distance_m} label="absen pulang" />
+                          {att.check_out_gps_emergency && (
+                            <button type="button" onClick={() => att.check_out_photo_url && openLightbox(att.check_out_photo_url, `Absen DARURAT pulang — ${att.check_out_distance_m ?? '?'} m dari cabang`)}
+                              className="mt-1 block mx-auto px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-800 text-[10px] font-semibold hover:bg-amber-200"
+                              title={`Absen darurat: terdeteksi ${att.check_out_distance_m ?? '?'} m dari cabang (di luar radius). Klik untuk cek foto.`}>
+                              🚨 Darurat · cek foto
+                            </button>
+                          )}
                         </td>
                         <td className="px-4 py-3 text-center">
                           {att.late_minutes > 0 ? <span className="bg-red-50 text-red-700 px-2 py-0.5 rounded text-xs font-semibold">{att.late_minutes} mnt</span> : <span className="text-slate-300 text-xs">-</span>}
@@ -1290,10 +1348,26 @@ export default function RekapAbsensiPage() {
                         <td className="px-4 py-3 text-sm text-center font-medium text-emerald-600">
                           {fmtTs(att.check_in)}
                           {att.check_in_photo_url && <button type="button" onClick={() => openLightbox(att.check_in_photo_url!, 'Foto absen masuk')} className="ml-1 text-slate-400 hover:text-blue-600" title="Lihat foto absen masuk">📷</button>}
+                          <MapPin lat={att.check_in_lat} lng={att.check_in_lng} distance={att.check_in_distance_m} label="absen masuk" />
+                          {att.check_in_gps_emergency && (
+                            <button type="button" onClick={() => att.check_in_photo_url && openLightbox(att.check_in_photo_url, `Absen DARURAT masuk — ${att.check_in_distance_m ?? '?'} m dari cabang`)}
+                              className="mt-1 block mx-auto px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-800 text-[10px] font-semibold hover:bg-amber-200"
+                              title={`Absen darurat: terdeteksi ${att.check_in_distance_m ?? '?'} m dari cabang (di luar radius). Klik untuk cek foto.`}>
+                              🚨 Darurat · cek foto
+                            </button>
+                          )}
                         </td>
                         <td className="px-4 py-3 text-sm text-center font-medium text-blue-600">
                           {fmtTs(att.check_out)}
                           {att.check_out_photo_url && <button type="button" onClick={() => openLightbox(att.check_out_photo_url!, 'Foto absen pulang')} className="ml-1 text-slate-400 hover:text-blue-600" title="Lihat foto absen pulang">📷</button>}
+                          <MapPin lat={att.check_out_lat} lng={att.check_out_lng} distance={att.check_out_distance_m} label="absen pulang" />
+                          {att.check_out_gps_emergency && (
+                            <button type="button" onClick={() => att.check_out_photo_url && openLightbox(att.check_out_photo_url, `Absen DARURAT pulang — ${att.check_out_distance_m ?? '?'} m dari cabang`)}
+                              className="mt-1 block mx-auto px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-800 text-[10px] font-semibold hover:bg-amber-200"
+                              title={`Absen darurat: terdeteksi ${att.check_out_distance_m ?? '?'} m dari cabang (di luar radius). Klik untuk cek foto.`}>
+                              🚨 Darurat · cek foto
+                            </button>
+                          )}
                         </td>
                         <td className="px-4 py-3 text-center">
                           {att.late_minutes > 0 ? <span className="bg-red-50 text-red-700 px-2 py-0.5 rounded text-xs font-semibold">{att.late_minutes} mnt</span> : <span className="text-slate-300 text-xs">-</span>}
@@ -1449,7 +1523,7 @@ export default function RekapAbsensiPage() {
                     onClick={() => setBulkKet(val)}
                     className={`py-2.5 text-sm font-medium rounded-lg border-2 transition ${bulkKet === val ? active : 'border-slate-200 text-slate-500 bg-white hover:bg-slate-50'} ${val === 'resign' ? 'col-span-2' : ''}`}
                   >
-                    {label}{val === 'resign' ? ' (dipotong seperti Izin)' : ''}
+                    {label}{val === 'resign' ? ' (gaji pro-rata s/d H-1)' : ''}
                   </button>
                 ))}
               </div>
@@ -1519,7 +1593,7 @@ export default function RekapAbsensiPage() {
                     { val:'absent',     label:'Alpha',      active:'border-red-400 bg-red-50 text-red-700',         span: false },
                     { val:'sick',       label:'Sakit',      active:'border-blue-400 bg-blue-50 text-blue-700',      span: false },
                     { val:'permission', label:'Izin',       active:'border-yellow-400 bg-yellow-50 text-yellow-700', span: false },
-                    { val:'resign',     label:'Resign (dipotong seperti Izin)', active:'border-rose-500 bg-rose-50 text-rose-700', span: true },
+                    { val:'resign',     label:'Resign (gaji pro-rata s/d H-1)', active:'border-rose-500 bg-rose-50 text-rose-700', span: true },
                   ].map(({val,label,active,span})=>(
                     <button key={val} type="button"
                       onClick={()=>setAbsenForm({...absenForm, status:val})}

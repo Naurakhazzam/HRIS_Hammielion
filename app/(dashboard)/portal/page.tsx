@@ -1,5 +1,6 @@
 'use client'
 
+import { fetchPayrollRules } from '@/lib/payrollRules'
 import { useState, useEffect } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
@@ -10,6 +11,9 @@ import { chargeableLateMinutes } from '@/lib/lateTolerance'
 import { getUpcomingRosterPeriod, rosterPeriodLabel, DAYOFF_PICK_QUOTA } from '@/lib/rosterPeriod'
 import { localDateStr } from '@/lib/date'
 import { calcDailyAccrual, type AccrualAttendanceDay } from '@/lib/salaryAccrualEstimate'
+import { DISCIPLINE_FEE_STATUSES, ABSENCE_ATTENDANCE_COLUMNS, fetchHolidayDates, calcProRataFactor, adminFeeItemsFrom, type AbsenceAttendance, type AdminFeeItem } from '@/lib/payrollAbsence'
+import { NEW_RULES_CUTOFF_DATE } from '@/lib/escalatingDeduction'
+import AdminFeeDetail from '@/components/AdminFeeDetail'
 import { fetchIncompleteCheckouts as fetchIncompleteCheckoutsShared, type IncompleteCheckoutItem } from '@/lib/checkoutClarification'
 import AlphaKlarifikasiPanel from '@/components/AlphaKlarifikasiPanel'
 import OvertimeKlaimPanel from '@/components/OvertimeKlaimPanel'
@@ -97,7 +101,7 @@ export default function PortalDashboardPage() {
   const [upcomingOff, setUpcomingOff] = useState<string[]>([])
   const [leaveInfo, setLeaveInfo] = useState<{ joinDate: string | null; usedDays: number }>({ joinDate: null, usedDays: 0 })
   const [kasbonSaldo, setKasbonSaldo] = useState(0)
-  const [estPotongan, setEstPotongan] = useState({ keterlambatan: 0, kasbon: 0 })
+  const [estPotongan, setEstPotongan] = useState({ keterlambatan: 0, kasbon: 0, denda: 0, dendaItems: [] as AdminFeeItem[] })
   const [estPendapatan, setEstPendapatan] = useState({ base: 0, posAllow: 0, mealAllow: 0, specAllow: 0, lembur: 0 })
   const [estPeriodStatus, setEstPeriodStatus] = useState<'belum' | 'proses' | 'lunas'>('belum')
   // Perkiraan pendapatan PERIODE BERJALAN (live, 26 bulan ini s/d sekarang) -- beda dari
@@ -107,6 +111,7 @@ export default function PortalDashboardPage() {
   const [estPendapatanBerjalan, setEstPendapatanBerjalan] = useState({
     accruedGross: 0, accruedDeduction: 0, accruedNet: 0,
     daysCounted: 0, daysElapsed: 0, alphaDays: 0, lembur: 0, flatSalary: false,
+    adminFeeTotal: 0, adminFeeItems: [] as AdminFeeItem[],
   })
   const [quotaLibur, setQuotaLibur] = useState<{ submitted: number; draft: number; label: string; daysUntil: number } | null>(null)
 
@@ -139,14 +144,14 @@ export default function PortalDashboardPage() {
     const { data: { user } } = await supabase.auth.getUser()
     if (!user) { router.push('/login'); return }
 
-    const { data: userData } = await supabase.from('users').select('role, employee_id, employees(full_name, join_date, flat_salary)').eq('id', user.id).single()
+    const { data: userData } = await supabase.from('users').select('role, employee_id, employees(full_name, join_date, last_working_date, flat_salary, employee_type)').eq('id', user.id).single()
     if (!userData) { setLoading(false); return }
 
     // Preview Tampilan Karyawan: sama seperti halaman Portal Saya lain, tampilkan data contoh
     // nyata (bukan akun admin sendiri) supaya Owner/HR bisa cek tampilan karyawan biasa.
     const previewing = ['owner', 'hr', 'finance'].includes(userData.role) && isPreviewModeClient()
     const emp = previewing
-      ? (await supabase.from('employees').select('full_name, join_date, flat_salary').eq('id', PREVIEW_EMPLOYEE_ID).single()).data
+      ? (await supabase.from('employees').select('full_name, join_date, last_working_date, flat_salary, employee_type').eq('id', PREVIEW_EMPLOYEE_ID).single()).data
       : (userData as any).employees
     const effectiveId = previewing ? PREVIEW_EMPLOYEE_ID : userData.employee_id
     if (!effectiveId) { setLoading(false); return }
@@ -160,8 +165,8 @@ export default function PortalDashboardPage() {
       fetchUpcomingOff(effectiveId),
       fetchKasbonSaldo(effectiveId),
       fetchEstimasiPotongan(effectiveId),
-      fetchEstimasiPendapatan(effectiveId),
-      fetchEstimasiPendapatanBerjalan(effectiveId, emp?.join_date ?? null, emp?.flat_salary === true),
+      fetchEstimasiPendapatan(effectiveId, emp?.join_date ?? null, emp?.last_working_date ?? null),
+      fetchEstimasiPendapatanBerjalan(effectiveId, emp?.join_date ?? null, emp?.flat_salary === true, emp?.employee_type === 'training', emp?.last_working_date ?? null),
       fetchStatusBayarPeriode(effectiveId),
       fetchQuotaLibur(effectiveId),
       fetchIncompleteCheckouts(effectiveId),
@@ -245,15 +250,21 @@ export default function PortalDashboardPage() {
     const lastDay = toDateStr(period.end)
     const m = period.labelMonth + 1, y = period.labelYear
 
-    const [{ data: lateDef }, { data: atts }, { data: kasbonDed }] = await Promise.all([
-      supabase.from('salary_defaults').select('late_penalty_per_minute').limit(1).maybeSingle(),
+    const [rules, { data: atts }, { data: kasbonDed }, { data: feeAtts }] = await Promise.all([
+      fetchPayrollRules(supabase, firstDay),
       supabase.from('attendances').select('late_minutes, source').eq('employee_id', employeeId).gte('date', firstDay).lte('date', lastDay).gt('late_minutes', 0),
       supabase.from('kasbon_deductions').select('amount').eq('employee_id', employeeId).eq('deduction_month', m).eq('deduction_year', y).eq('status', 'pending'),
+      // Denda Lupa Absen (klarifikasi disetujui HR) -- nominal pasti, sama dengan yang dipotong slip.
+      // Periode sebelum aturan baru tidak kena denda (lihat calcAbsence).
+      lastDay < NEW_RULES_CUTOFF_DATE ? Promise.resolve({ data: [] }) :
+        supabase.from('attendances').select(ABSENCE_ATTENDANCE_COLUMNS).eq('employee_id', employeeId).gte('date', firstDay).lte('date', lastDay).gt('admin_fee', 0),
     ])
-    const rate = Number(lateDef?.late_penalty_per_minute ?? 0)
+    const rate = rules.late_penalty_per_minute
     const keterlambatan = (atts || []).reduce((s, a: any) => s + chargeableLateMinutes(Number(a.late_minutes), a.source) * rate, 0)
     const kasbon = (kasbonDed || []).reduce((s, d: any) => s + Number(d.amount), 0)
-    setEstPotongan({ keterlambatan, kasbon })
+    const dendaItems = adminFeeItemsFrom((feeAtts || []) as AbsenceAttendance[])
+    const denda = dendaItems.reduce((s, i) => s + i.amount, 0)
+    setEstPotongan({ keterlambatan, kasbon, denda, dendaItems })
   }
 
   // Keterangan "Sudah/Belum Dibayarkan" buat kartu Perkiraan -- murni informasi, TIDAK dipakai
@@ -270,26 +281,29 @@ export default function PortalDashboardPage() {
   // aktif (bukan dari slip gaji, karena bulan berjalan belum tentu ada slipnya), lembur diambil
   // dari overtime_claims yang sudah APPROVED periode ini (bukan pending, biar tidak terlalu
   // optimis). Bonus (KPI, dll) sengaja tidak diikutkan -- itu baru final saat Finance proses slip.
-  async function fetchEstimasiPendapatan(employeeId: string) {
+  async function fetchEstimasiPendapatan(employeeId: string, joinDate: string | null, lastWorkingDate: string | null) {
     const period = getDisplayedPayrollPeriod(today)
     const firstDay = toDateStr(period.start)
     const lastDay = toDateStr(period.end)
 
-    const [{ data: sc }, { data: claims }] = await Promise.all([
+    const [{ data: sc }, { data: claims }, rules] = await Promise.all([
       // effective_date dibatasi sampai AKHIR periode yg ditampilkan (bukan "hari ini") -- supaya
       // kalau gaji karyawan ini berubah SETELAH periode itu tutup, perkiraan tetap pakai gaji
       // yang benar-benar berlaku SAAT periode itu, bukan gaji terbarunya sekarang.
       supabase.from('salary_components').select('base_salary, position_allowance, meal_allowance, special_allowance, overtime_rate_per_hour')
         .eq('employee_id', employeeId).lte('effective_date', lastDay).order('effective_date', { ascending: false }).limit(1).maybeSingle(),
       supabase.from('overtime_claims').select('overtime_hours_detected').eq('employee_id', employeeId).eq('status', 'approved').gte('date', firstDay).lte('date', lastDay),
+      fetchPayrollRules(supabase, firstDay),
     ])
-    const rate = Number(sc?.overtime_rate_per_hour ?? 0)
+    const rate = rules.overtime_rate_per_hour
     const jamLembur = (claims || []).reduce((s, c: any) => s + Number(c.overtime_hours_detected), 0)
+    // Pro-rata sama dengan slip (masuk/masuk kembali/resign di tengah periode).
+    const pr = calcProRataFactor(joinDate, lastWorkingDate, firstDay, lastDay)
     setEstPendapatan({
-      base: Number(sc?.base_salary ?? 0),
-      posAllow: Number(sc?.position_allowance ?? 0),
-      mealAllow: Number(sc?.meal_allowance ?? 0),
-      specAllow: Number(sc?.special_allowance ?? 0),
+      base: Math.round(Number(sc?.base_salary ?? 0) * pr),
+      posAllow: Math.round(Number(sc?.position_allowance ?? 0) * pr),
+      mealAllow: Math.round(Number(sc?.meal_allowance ?? 0) * pr),
+      specAllow: Math.round(Number(sc?.special_allowance ?? 0) * pr),
       lembur: jamLembur * rate,
     })
   }
@@ -300,7 +314,7 @@ export default function PortalDashboardPage() {
   // valid dihitung di akhir periode) -- jadi angka di sini perkiraan kasar, bisa sedikit lebih
   // pesimis dari slip asli Finance kalau ada izin/sakit di awal periode. Karyawan flat_salary
   // (gaji tetap apa adanya, tanpa potongan/absen) tidak diikutkan akumulasi, cukup tampil penuh.
-  async function fetchEstimasiPendapatanBerjalan(employeeId: string, joinDate: string | null, flatSalary: boolean) {
+  async function fetchEstimasiPendapatanBerjalan(employeeId: string, joinDate: string | null, flatSalary: boolean, isTraining: boolean, lastWorkingDate: string | null) {
     const period = getCurrentPayrollPeriod(today)
     const firstDay = localDateStr(period.start)
     const lastDay = localDateStr(period.end)
@@ -309,33 +323,37 @@ export default function PortalDashboardPage() {
     const yesterday = localDateStr(yesterdayDate)
     const cutoffDate = yesterday > lastDay ? lastDay : yesterday
 
-    const [{ data: sc }, { data: atts }, { data: roster }, { data: claims }] = await Promise.all([
+    const [{ data: sc }, { data: atts }, { data: roster }, { data: claims }, { data: fees }, holidayDates, rules] = await Promise.all([
       supabase.from('salary_components').select('base_salary, position_allowance, meal_allowance, special_allowance, overtime_rate_per_hour')
         .eq('employee_id', employeeId).lte('effective_date', lastDay).order('effective_date', { ascending: false }).limit(1).maybeSingle(),
       cutoffDate < firstDay ? Promise.resolve({ data: [] }) :
-        supabase.from('attendances').select('date, status, admin_fee').eq('employee_id', employeeId).gte('date', firstDay).lte('date', cutoffDate),
+        supabase.from('attendances').select(ABSENCE_ATTENDANCE_COLUMNS).eq('employee_id', employeeId).gte('date', firstDay).lte('date', cutoffDate),
       cutoffDate < firstDay ? Promise.resolve({ data: [] }) :
         supabase.from('employee_roster').select('date').eq('employee_id', employeeId).eq('is_day_off', true).gte('date', firstDay).lte('date', cutoffDate),
       supabase.from('overtime_claims').select('overtime_hours_detected').eq('employee_id', employeeId).eq('status', 'approved').gte('date', firstDay).lte('date', lastDay),
+      supabase.from('roster_pick_requests').select('discipline_fee').eq('employee_id', employeeId).eq('period_start', firstDay).in('status', DISCIPLINE_FEE_STATUSES),
+      fetchHolidayDates(supabase, firstDay, lastDay),
+      fetchPayrollRules(supabase, firstDay),
     ])
 
     const base = Number(sc?.base_salary ?? 0)
     const pos = Number(sc?.position_allowance ?? 0)
     const meal = Number(sc?.meal_allowance ?? 0)
     const special = Number(sc?.special_allowance ?? 0)
-    const otRate = Number(sc?.overtime_rate_per_hour ?? 0)
+    const otRate = rules.overtime_rate_per_hour
     const jamLembur = (claims || []).reduce((s: number, c: any) => s + Number(c.overtime_hours_detected), 0)
     const lembur = jamLembur * otRate
 
     if (flatSalary) {
       const full = base + pos + meal + special
-      setEstPendapatanBerjalan({ accruedGross: full, accruedDeduction: 0, accruedNet: full, daysCounted: 0, daysElapsed: 0, alphaDays: 0, lembur, flatSalary: true })
+      setEstPendapatanBerjalan({ accruedGross: full, accruedDeduction: 0, accruedNet: full, daysCounted: 0, daysElapsed: 0, alphaDays: 0, lembur, flatSalary: true, adminFeeTotal: 0, adminFeeItems: [] })
       return
     }
 
     const dailyRate = Math.round((base + pos + meal + special) / 26)
     const rosterOffDates = new Set((roster || []).map((r: any) => r.date as string))
-    const result = calcDailyAccrual(dailyRate, firstDay, cutoffDate, joinDate, (atts || []) as AccrualAttendanceDay[], rosterOffDates)
+    const disciplineFeeTotal = (fees || []).reduce((s: number, r: any) => s + Number(r.discipline_fee ?? 0), 0)
+    const result = calcDailyAccrual(dailyRate, firstDay, cutoffDate, joinDate, (atts || []) as AccrualAttendanceDay[], rosterOffDates, { lastDay, isTraining, disciplineFeeTotal, lastWorkingDate, holidayDates, rules })
     setEstPendapatanBerjalan({ ...result, lembur, flatSalary: false })
   }
 
@@ -443,7 +461,7 @@ export default function PortalDashboardPage() {
   // tidak memasukkan bonus apa pun, dan potongan sengaja tidak memasukkan kehilangan kasir/barang
   // (lihat fetchEstimasiPotongan/fetchEstimasiPendapatan) -- murni perkiraan kasar.
   const estTotalPendapatan = estPendapatan.base + estPendapatan.posAllow + estPendapatan.mealAllow + estPendapatan.specAllow + estPendapatan.lembur
-  const estTotalPotongan = estPotongan.keterlambatan + estPotongan.kasbon
+  const estTotalPotongan = estPotongan.keterlambatan + estPotongan.kasbon + estPotongan.denda
 
   const eligible = leaveInfo.joinDate ? isEligibleForAnnualLeave(leaveInfo.joinDate) : false
   const remainingLeave = Math.max(0, ANNUAL_LEAVE_QUOTA_DAYS - leaveInfo.usedDays)
@@ -650,7 +668,13 @@ export default function PortalDashboardPage() {
           <div className="mt-3 pt-3 border-t border-slate-100 space-y-1 text-xs text-slate-600">
             {estPotongan.keterlambatan > 0 && <div className="flex justify-between"><span>Keterlambatan</span><span className="text-red-500">-{fmtRp(estPotongan.keterlambatan)}</span></div>}
             {estPotongan.kasbon > 0 && <div className="flex justify-between"><span>Cicilan Kasbon</span><span className="text-red-500">-{fmtRp(estPotongan.kasbon)}</span></div>}
-            {estPotongan.keterlambatan === 0 && estPotongan.kasbon === 0 && <p className="text-slate-300 italic">Belum ada potongan tercatat periode ini 🎉</p>}
+            {estPotongan.denda > 0 && (
+              <div>
+                <div className="flex justify-between"><span>Denda Lupa Absen</span><span className="text-red-500">-{fmtRp(estPotongan.denda)}</span></div>
+                <AdminFeeDetail items={estPotongan.dendaItems} />
+              </div>
+            )}
+            {estPotongan.keterlambatan === 0 && estPotongan.kasbon === 0 && estPotongan.denda === 0 && <p className="text-slate-300 italic">Belum ada potongan tercatat periode ini 🎉</p>}
           </div>
           <p className="text-[10px] text-slate-400 mt-3 pt-3 border-t border-slate-100">
             Perkiraan sementara. Belum termasuk kehilangan kasir, kehilangan barang, sakit/izin/alpha, dll -- baru dihitung final saat slip gaji diproses Finance.
@@ -695,7 +719,13 @@ export default function PortalDashboardPage() {
               </p>
               <div className="mt-3 pt-3 border-t border-slate-100 space-y-1 text-xs text-slate-600">
                 <div className="flex justify-between"><span>Akumulasi Gaji Pokok + Tunjangan</span><span className="font-medium">{fmtRp(estPendapatanBerjalan.accruedGross)}</span></div>
-                {estPendapatanBerjalan.accruedDeduction > 0 && <div className="flex justify-between text-red-500"><span>Potongan Izin/Sakit/Alpha (akumulasi)</span><span>-{fmtRp(estPendapatanBerjalan.accruedDeduction)}</span></div>}
+                {estPendapatanBerjalan.accruedDeduction - estPendapatanBerjalan.adminFeeTotal > 0 && <div className="flex justify-between text-red-500"><span>Potongan Izin/Sakit/Alpha (akumulasi)</span><span>-{fmtRp(estPendapatanBerjalan.accruedDeduction - estPendapatanBerjalan.adminFeeTotal)}</span></div>}
+                {estPendapatanBerjalan.adminFeeTotal > 0 && (
+                  <div>
+                    <div className="flex justify-between text-red-500"><span>Denda Lupa Absen</span><span>-{fmtRp(estPendapatanBerjalan.adminFeeTotal)}</span></div>
+                    <AdminFeeDetail items={estPendapatanBerjalan.adminFeeItems} />
+                  </div>
+                )}
                 {estPendapatanBerjalan.lembur > 0 && <div className="flex justify-between text-emerald-600"><span>Upah Lembur (disetujui)</span><span>+{fmtRp(estPendapatanBerjalan.lembur)}</span></div>}
                 {estPendapatanBerjalan.alphaDays > 0 && <p className="text-amber-600 italic pt-1">{estPendapatanBerjalan.alphaDays} hari tanpa keterangan (alpha) belum ditambahkan ke saldo.</p>}
               </div>

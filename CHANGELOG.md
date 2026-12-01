@@ -2440,14 +2440,150 @@ Ditemukan saat memeriksa struktur database untuk dokumen v3. Policy `users_updat
 
 ---
 
-### 150. Toleransi Telat: 5 → 10 Menit, Berlaku Semua Sumber Absen
+### 150. Edit Darurat Rute di Laporan Pengiriman (migrasi 104)
 
-**Masalah:** `lib/lateTolerance.ts` hanya mentoleransi telat ≤5 menit untuk absen bersumber `qr` (awalnya dibuat sebagai antisipasi HP lemot saat scan). Padahal kebijakan Owner (lihat Aturan Potongan Gaji) adalah toleransi telat berlaku untuk **semua orang**, bukan cuma yang absen QR — absen fingerprint/manual yang telat 1 menit saja langsung kena potong penuh.
+**Kebutuhan:** trip kadang jalan ke rute lain dari yang tertulis di rencana. Untuk administrasi, rute harus dikoreksi dan upah ritase driver/kenek ikut tarif rute yang sebenarnya.
 
-**Perubahan (12 Desember 2026, keputusan Owner):**
+- Di rincian trip ada tombol **⚠️ Edit Darurat Rute** (Owner/HR/Finance): pilih rute sebenarnya + alasan wajib. Popup menampilkan upah lama, upah baru, dan selisihnya sebelum disimpan.
+- RPC `emergency_change_plan_route`: ganti `route_id` rencana; kalau trip sudah selesai, baris `delivery_trips` ikut diganti rute + `driver_earning`/`helper_earning` dihitung ulang dari `driver_rate_configs` (mobil × rute baru, ada/tidak kenek). Trip yang belum selesai cukup ganti rute; upah dihitung dari rute baru saat Selesai Kirim.
+- Ditolak kalau upah driver atau kenek trip itu sudah dibayar, atau tarif mobil di rute baru belum disetup.
+- Jejak di tabel `logistics_route_corrections` (rute & upah lama/baru, alasan, siapa, kapan), tampil di rincian trip + badge "Rute dikoreksi kantor" di kartu trip.
+
+| File | Perubahan |
+|---|---|
+| `database/migrations/104_logistics_route_emergency_edit.sql` | Tabel jejak + RPC edit darurat rute |
+| `app/(dashboard)/logistik/laporan/page.tsx` | Tombol, popup, dan riwayat Edit Darurat Rute |
+
+### 151. Persetujuan Kasbon oleh Owner/HR/Finance + Nominal Cair Bisa Diatur (migrasi 105)
+
+**Masalah:** kasbon driver/kenek tidak masuk potongan di Penggajian Driver karena masih `pending_approval` — cuma Owner yang bisa menyetujui, dan Penggajian Driver hanya memotong kasbon `active`. Nominal cair kasbon driver/kenek juga selalu sama dengan pengajuan.
+
+- **Verifikasi Keuangan → Kasbon:** alur 2 tahap (Finance cek nominal → Owner verifikasi) diganti satu langkah **Setujui** oleh Owner/HR/Finance. Di popup diisi **Nominal yang Cair** (default = pengajuan) + cicilan per bulan. RPC `approve_kasbon_request` mengunci baris, menyimpan nominal pengajuan awal di `original_amount_requested`, dan membuat cicilan `kasbon_deductions` dalam satu transaksi. Tolak lewat RPC `reject_kasbon_request`. Baris lama berstatus `finance_reviewed` tetap bisa disetujui.
+- **Verifikasi Keuangan → Kasbon Driver/Kenek:** Owner/HR/Finance bisa menyetujui, dengan popup **Nominal yang Cair**. `approve_driver_kasbon`/`approve_helper_kasbon` sekarang menerima `p_amount` (opsional), mengubah `total_amount`/`remaining_amount`, dan menyimpan nominal awal di kolom baru `original_amount`. Kas Keluar pencairan otomatis ikut nominal cair.
+- **Menu Kasbon → tab Driver/Kenek:** tombol Setujui (Owner-saja) diganti link ke Verifikasi Keuangan, supaya persetujuan + pengaturan nominal cair cuma di satu tempat.
+
+| File | Perubahan |
+|---|---|
+| `database/migrations/105_kasbon_approval_hr_finance.sql` | RPC approve/reject kasbon untuk Owner/HR/Finance, nominal cair |
+| `app/(dashboard)/keuangan/approval/page.tsx` | Popup Setujui dengan Nominal Cair (kasbon karyawan & driver/kenek) |
+| `app/(dashboard)/kasbon/page.tsx` | Tombol Setujui driver/kenek → link Verifikasi Keuangan; label status |
+
+---
+
+### 152. Susulan & Hapus Belanja Supplier oleh Kantor di Laporan Pengiriman (migrasi 106)
+
+**Masalah:** trip sudah Selesai tapi belanja supplier yang dikerjakan driver tidak tercatat (lupa dilaporkan / tidak ada di rencana), jadi upah ritase belanjanya hilang. Trip Selesai sudah tidak muncul di HP driver dan Rencana tidak bisa diubah lagi, jadi tidak ada cara memperbaikinya. Belanja yang salah dicatat juga tidak bisa dihapus beserta upahnya.
+
+- Di rincian trip Selesai ada tombol **🛒 Susulan Belanja** (Owner/HR/Finance): pilih rute Belanja + alasan wajib, **tanpa foto nota**. RPC `office_add_supplier_task` membuat tugas belanja berstatus selesai + baris `delivery_trips` dari tarif mobil × rute belanja, dengan **tanggal = tanggal trip**. Ada peringatan kalau di minggu gajian itu sudah ada upah yang dibayar.
+- Tiap belanja punya tombol **Hapus** (Owner/HR/Finance, alasan wajib). RPC `office_delete_supplier_task` menghapus tugas + upahnya, dan ditolak kalau upah driver/kenek sudah dibayar.
+- Jejak tambah/hapus di tabel `logistics_supplier_task_corrections`, ditampilkan di rincian trip. Belanja susulan diberi label "Susulan kantor".
+- Constraint `supplier_task_requires_proof_when_done` dilonggarkan: belanja selesai boleh tanpa foto kalau ada `office_reason`.
+- Fix `complete_supplier_task` (oleh driver): `trip_date` sekarang = tanggal trip, bukan hari ini. Sebelumnya belanja yang diproses lewat tengah malam bisa masuk minggu gajian yang salah.
+
+| File | Perubahan |
+|---|---|
+| `database/migrations/106_logistics_supplier_task_office_fix.sql` | Kolom susulan, tabel jejak, RPC susulan/hapus, fix tanggal `complete_supplier_task` |
+| `app/(dashboard)/logistik/laporan/page.tsx` | Tombol Susulan Belanja, tombol Hapus, popup, dan riwayat koreksi belanja |
+
+---
+
+### 153. Filter Mobil + Filter Tanggal Cepat di Laporan Pengiriman
+
+**Kebutuhan:** melihat laporan per mobil (dengan total uang yang ikut menyesuaikan) dan pilihan tanggal cepat, bukan cuma per bulan.
+
+- **Periode:** tombol **Hari ini · Kemarin · Minggu ini · Bulan ini**, plus dropdown "Pilih bulan lain…" untuk riwayat 12 bulan. "Minggu ini" = minggu gajian driver, **Jumat s/d Kamis** (sama dengan `week_start_date` upah ritase). Default: Bulan ini.
+- **Mobil:** dropdown "Semua mobil" + daftar mobil. Disaring di browser, jadi **semua kartu** (uang tunai terverifikasi/belum, nota, piutang, lebih bayar, transfer/tempo, kejadian, gagal kirim), daftar trip, dan checkbox "belum diverifikasi" ikut mobil yang dipilih.
+- Baris "Menampilkan: …" menunjukkan periode, mobil, dan jumlah trip yang sedang ditampilkan. Label periode juga dipakai di popup Kejadian/Gagal Kirim.
+
+| File | Perubahan |
+|---|---|
+| `app/(dashboard)/logistik/laporan/page.tsx` | Filter preset tanggal + filter mobil, total dihitung dari trip yang lolos filter |
+
+---
+
+### 154. Tutup Paksa Trip Pengiriman oleh Kantor (migrasi 107)
+
+**Masalah:** trip pengiriman toko cuma bisa Selesai lewat HP driver/kenek (Lapor Sampai Garasi). Kalau HP rusak, driver lupa menutup, atau ada toko/retur yang tidak bisa diproses, trip tersangkut di status berjalan selamanya dan upah ritasenya tidak pernah tercatat. (`force_close_tp_trip` yang sudah ada hanya untuk trip Kirim Barang.)
+
+- Di rincian trip yang **Sedang Berjalan / Menuju Garasi** ada tombol **⛔ Tutup Paksa Trip** (Owner/HR/Finance). Popup menampilkan apa yang akan terjadi sebelum disimpan, dengan alasan wajib.
+- RPC `office_force_complete_plan`:
+  - Toko yang belum diproses → `failed` dengan pilihan **Kirim Besok** (default) atau **Gagal**. Surat Jalan/paket cabang diurus trigger `handle_plan_store_outcome`, sama seperti driver menekan tombolnya.
+  - Tugas belanja yang belum diproses **dihapus** (tanpa upah). Kalau ternyata dikerjakan → Susulan Belanja (#152).
+  - Retur/barang potong nota yang masih dibawa → `selesai` dengan catatan tutup paksa (pola sama dengan `force_close_tp_trip`).
+  - Upah ritase dibuat dari tarif mobil × rute di tanggal trip, kecuali centang "Catat upah ritase" dihilangkan (trip ternyata tidak jalan).
+- Kolom baru `force_closed_by`, `force_closed_by_name`, `force_closed_at`, `force_close_reason`, `force_close_summary` di `logistics_delivery_plans`. Tampil sebagai badge "⛔ Ditutup paksa kantor" + kotak keterangan di rincian trip.
+
+| File | Perubahan |
+|---|---|
+| `database/migrations/107_logistics_force_complete_plan.sql` | Kolom jejak + RPC tutup paksa trip |
+| `app/(dashboard)/logistik/laporan/page.tsx` | Tombol, popup, badge, dan keterangan Tutup Paksa Trip |
+
+---
+
+### 155. Satukan Aturan Libur — Ajukan Libur, Ganti Libur, Tukar saat Absen (migrasi 108)
+
+**Masalah:** Owner melaporkan karyawan kesulitan mengajukan libur. Ditemukan aturan yang saling tumpang tindih:
+- Batas **3 orang/hari se-perusahaan** (bukan per cabang) — 25 karyawan × 4 libur = 100 hari libur, slotnya cuma ~90.
+- Batas 1 weekend: RLS mengecualikan cabang ≤ 2 orang, halaman memblokir semua orang, HR menolak manual.
+- "Jangan barengan satu cabang" & "jarak 5 hari" tertulis cuma peringatan, tapi separuh alasan penolakan HR justru soal barengan.
+- Ganti Libur & Tukar saat Absen tidak mengecek kuota/weekend/batas per hari (Ganti Libur malah wajib tukar begitu ada 1 rekan libur).
+- Libur yang dipindah tetap tercatat `approved` di tanggal lama ("libur hantu", 8 kasus) — tetap memakan slot & hitungan weekend.
+
+**Aturan baru (dikonfirmasi Owner), satu sumber `dayoff_block_reason` dipakai di semua jalur:**
+1. Jatah 4 hari libur per periode 26–25, dihitung dari jadwal yang benar-benar berlaku (`employee_roster`) + pengajuan yang belum diputuskan.
+2. Maks. 1 Sabtu/Minggu per periode untuk semua karyawan.
+3. Per cabang per hari maks. **2 orang** libur; cabang dengan ≤ 2 karyawan maks. **1 orang**. Driver & gaji flat tidak dihitung.
+4. Aturan jarak 5 hari dihapus.
+
+**Perubahan:**
+- Status baru `moved` di `roster_pick_requests` + trigger `trg_mark_roster_pick_moved` di `employee_roster`; 8 libur hantu dirapikan.
+- Aturan isi pindah dari RLS ke trigger (pesan error jelas, bukan "row-level security"); cek tanggal pakai WIB.
+- RPC baru `get_dayoff_block_reasons` & `get_dayoff_branch_cap` — kalender Ajukan Libur, Ganti Libur, dan Tukar saat Absen mengunci tanggal yang melanggar beserta alasannya.
+- Ganti Libur: pindah langsung boleh selama cabang belum penuh; tukar cuma wajib kalau penuh; kuota/weekend dicek untuk kedua pihak, dan dicek ulang saat HR menyetujui.
+- Tukar saat Absen tetap jadi jalur darurat, tapi tanggal penggantinya ikut aturan yang sama.
+- `get_dayoff_quota_status`: "disetujui" = libur yang ada di jadwal periode itu.
+- Penggajian: denda disiplin libur tidak lagi ikut menghitung pengajuan yang ditolak.
+
+| File | Perubahan |
+|---|---|
+| `database/migrations/108_dayoff_rules_unified.sql` | Fungsi aturan terpusat, status `moved`, RLS/trigger, RPC baru, Ganti/Tukar Libur ikut aturan |
+| `app/(dashboard)/portal/ajukan-libur/page.tsx` | Alasan blokir dari DB, batas per cabang, hapus peringatan jarak/barengan |
+| `app/(dashboard)/portal/ganti-libur/page.tsx` | Tukar cuma wajib kalau cabang penuh, tampilkan alasan blokir |
+| `components/AbsenSekarang.tsx` | Kalender tanggal pengganti mengunci tanggal yang melanggar aturan |
+| `app/(dashboard)/absensi/persetujuan-libur/page.tsx`, `components/PersetujuanLiburKalender.tsx` | Status Dipindah, hapus batas 3/hari & peringatan jarak |
+| `app/(dashboard)/panduan/page.tsx` | Teks aturan libur diperbarui |
+| `app/(dashboard)/penggajian/bulanan/page.tsx` | Denda disiplin abaikan pengajuan ditolak |
+
+---
+
+### 156. Koreksi Mobil/Driver/Kenek di Laporan Pengiriman (migrasi 110)
+
+**Masalah:** Ganti Driver/Kenek cuma ada di Detail Rencana (Kepala Gudang/Owner, sampai trip berjalan, tanpa jejak). Mobil tidak bisa diganti sama sekali, dan setelah trip Selesai upah ritase tercatat atas nama orang/tarif mobil yang salah.
+
+**Fitur (Owner/HR/Finance):** tombol **✏️ Koreksi Mobil/Driver/Kenek** di rincian setiap trip (semua status kecuali dibatalkan), alasan wajib minimal 5 huruf, dan pratinjau upah sebelum disimpan.
+- Upah yang sudah tercatat (trip utama + setiap belanja selesai) ikut dipindah ke orang/mobil yang baru.
+- Upah dihitung ulang dari tarif mobil × rute **hanya** kalau mobil berubah atau kenek ditambah/dihapus (tarif driver dengan/tanpa kenek berbeda). Kalau cuma ganti orang, nominalnya tetap.
+- Ditolak kalau ada upah driver/kenek trip itu yang sudah dibayar (koreksi lewat Penggajian Driver), kalau tarif mobil baru untuk rute itu belum disetup, atau kalau mobil baru sedang dipakai trip lain yang masih berjalan di tanggal yang sama.
+- Retur yang sedang dibawa ikut pindah ke driver baru (trigger `guard_plan_store_returns`).
+- Jejak koreksi disimpan di tabel `logistics_crew_corrections` dan tampil di kartu trip dengan badge "✏️ Mobil/Driver dikoreksi kantor".
+
+| File | Perubahan |
+|---|---|
+| `database/migrations/110_logistics_crew_correction.sql` | Tabel jejak + RPC `office_change_plan_crew` |
+| `app/(dashboard)/logistik/laporan/page.tsx` | Tombol, popup koreksi + pratinjau upah, riwayat & badge |
+
+---
+
+### 157. Toleransi Telat: 5 → 10 Menit, Berlaku Semua Sumber Absen
+
+**Masalah:** `lib/lateTolerance.ts` hanya mentoleransi telat ≤5 menit untuk absen bersumber `qr` (awalnya dibuat sebagai antisipasi HP lemot saat scan). Padahal kebijakan Owner adalah toleransi telat berlaku untuk **semua orang**, bukan cuma yang absen QR — absen fingerprint/manual yang telat 1 menit saja langsung kena potong penuh.
+
+**Perubahan (keputusan Owner, 1 Desember 2026):**
 - Ambang toleransi dinaikkan dari 5 menit → **10 menit**.
 - Toleransi sekarang berlaku untuk **semua sumber absen** (qr, fingerprint, manual), bukan cuma QR. `chargeableLateMinutes`/`isLateTolerated` tidak lagi memeriksa `source`.
-- Tidak mengubah apa yang ditampilkan ke karyawan (tetap tidak diumumkan nominal ambangnya di luar slip gaji).
+- Tidak mengubah apa yang ditampilkan ke karyawan (tetap tidak diumumkan nominal ambangnya).
+
+**Catatan:** perlu dicek konsistensi dengan `lib/payrollRules.ts` / `docs/ATURAN-PENGGAJIAN.md` (migrasi 109, 118) yang baru ditarik dari `origin/main` saat merge ini — ada kemungkinan ambang toleransi sudah dipindah ke sana sebagai aturan terpusat, bukan konstanta di `lib/lateTolerance.ts`.
 
 | File | Perubahan |
 |---|---|

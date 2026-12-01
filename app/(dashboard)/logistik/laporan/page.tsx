@@ -16,6 +16,16 @@ type Plan = {
   needs_refuel: boolean | null
   refuel_amount: number | null
   current_target_store_id: string | null
+  vehicle_id: string
+  route_id: string
+  driver_id: string
+  helper_id: string | null
+  delivery_trip_id: string | null
+  // Tutup Paksa Trip oleh kantor (migrasi 107).
+  force_closed_by_name: string | null
+  force_closed_at: string | null
+  force_close_reason: string | null
+  force_close_summary: string | null
   vehicles: { name: string; plate_number: string | null } | null
   delivery_routes: { name: string } | null
   driver: { full_name: string } | null
@@ -65,7 +75,39 @@ type PlanSupplierTask = {
   notes: string | null
   proof_photo_url: string | null
   resolved_at: string | null
+  // Susulan kantor (migrasi 106) -- dicatat Owner/HR/Finance setelah trip selesai, boleh tanpa foto.
+  office_reason: string | null
+  office_by_name: string | null
   delivery_routes: { name: string } | null
+}
+
+// Jejak Susulan / Hapus Belanja oleh kantor (migrasi 106).
+type SupplierCorrection = {
+  id: string
+  plan_id: string
+  action: 'tambah' | 'hapus'
+  driver_earning: number | null
+  helper_earning: number | null
+  reason: string
+  corrected_by_name: string | null
+  corrected_at: string
+  delivery_routes: { name: string } | null
+}
+
+type SupplierAdd = {
+  plan: Plan
+  routeId: string
+  reason: string
+  rates: { route_id: string; driver_rate_with_helper: number; driver_rate_without_helper: number; helper_rate: number }[]
+}
+
+type ForceClose = {
+  plan: Plan
+  reason: string
+  pendingKind: 'kirim_besok' | 'gagal'
+  payWage: boolean
+  // null = tarif mobil x rute belum disetup.
+  rate: { driver_rate_with_helper: number; driver_rate_without_helper: number; helper_rate: number } | null
 }
 
 type PlanReturn = {
@@ -78,6 +120,61 @@ type PlanReturn = {
   no_items_reason: string | null
   finished_at: string | null
   logistics_stores: { name: string } | null
+}
+
+// Jejak Edit Darurat Rute (migrasi 104) -- rute & upah sebelum/sesudah dikoreksi kantor.
+type RouteCorrection = {
+  id: string
+  plan_id: string
+  old_driver_earning: number | null
+  new_driver_earning: number | null
+  old_helper_earning: number | null
+  new_helper_earning: number | null
+  reason: string
+  corrected_by_name: string | null
+  corrected_at: string
+  old_route: { name: string } | null
+  new_route: { name: string } | null
+}
+
+type RouteEdit = {
+  plan: Plan
+  newRouteId: string
+  reason: string
+  // Upah tercatat sekarang (null = trip belum selesai, upah belum dibuat).
+  trip: { has_helper: boolean; driver_earning: number; helper_earning: number; payment_status: string; helper_payment_status: string | null } | null
+  rates: { route_id: string; driver_rate_with_helper: number; driver_rate_without_helper: number; helper_rate: number }[]
+}
+
+// Jejak Koreksi Mobil/Driver/Kenek (migrasi 110). Upah = total trip utama + belanja.
+type CrewCorrection = {
+  id: string
+  plan_id: string
+  old_driver_earning: number | null
+  new_driver_earning: number | null
+  old_helper_earning: number | null
+  new_helper_earning: number | null
+  reason: string
+  corrected_by_name: string | null
+  corrected_at: string
+  old_vehicle: { name: string } | null
+  new_vehicle: { name: string } | null
+  old_driver: { full_name: string } | null
+  new_driver: { full_name: string } | null
+  old_helper: { full_name: string } | null
+  new_helper: { full_name: string } | null
+}
+
+type CrewEdit = {
+  plan: Plan
+  vehicleId: string
+  driverId: string
+  helperId: string
+  reason: string
+  // Semua baris upah plan ini (trip utama + belanja selesai); kosong = trip belum selesai.
+  trips: { route_id: string; has_helper: boolean; driver_earning: number; helper_earning: number; payment_status: string; helper_payment_status: string | null }[]
+  // Tarif semua mobil untuk rute-rute di atas + rute rencana, supaya pratinjau ikut mobil yang dipilih.
+  rates: { vehicle_id: string; route_id: string; driver_rate_with_helper: number; driver_rate_without_helper: number; helper_rate: number }[]
 }
 
 type ReturnItem = {
@@ -94,6 +191,39 @@ const INCIDENT_LABEL: Record<string, string> = { tidak_ada: 'Tidak Ada', salah_m
 const fmtJam = (ts: string) => new Date(ts).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })
 
 const fmtRp = (n: number) => new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', maximumFractionDigits: 0 }).format(n)
+
+type DatePreset = 'today' | 'yesterday' | 'week' | 'month' | 'pickMonth' | 'custom'
+
+const DATE_PRESETS: { value: Exclude<DatePreset, 'pickMonth' | 'custom'>; label: string }[] = [
+  { value: 'today', label: 'Hari ini' },
+  { value: 'yesterday', label: 'Kemarin' },
+  { value: 'week', label: 'Minggu ini' },
+  { value: 'month', label: 'Bulan ini' },
+]
+
+// Rentang tanggal (inklusif) untuk filter. "Minggu ini" = minggu gajian driver, Jumat s/d Kamis
+// (sama dengan week_start_date di complete_logistics_delivery).
+// "Pilih tanggal" (custom): rentang bebas Dari–Sampai; kalau terbalik otomatis ditukar.
+function presetRange(preset: DatePreset, pickedMonth: string, customStart = '', customEnd = ''): { start: string; end: string } {
+  if (preset === 'custom' && customStart && customEnd) {
+    return customStart <= customEnd ? { start: customStart, end: customEnd } : { start: customEnd, end: customStart }
+  }
+  const now = new Date()
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+  const addDays = (d: Date, n: number) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + n)
+  if (preset === 'today') return { start: localDateStr(today), end: localDateStr(today) }
+  if (preset === 'yesterday') { const y = addDays(today, -1); return { start: localDateStr(y), end: localDateStr(y) } }
+  if (preset === 'week') {
+    const start = addDays(today, -((today.getDay() - 5 + 7) % 7))
+    return { start: localDateStr(start), end: localDateStr(addDays(start, 6)) }
+  }
+  const [year, month] = (preset === 'month'
+    ? [today.getFullYear(), today.getMonth() + 1]
+    : pickedMonth.split('-').map(Number))
+  return { start: localDateStr(new Date(year, month - 1, 1)), end: localDateStr(new Date(year, month, 0)) }
+}
+
+const fmtTgl = (s: string) => new Date(`${s}T00:00:00`).toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' })
 
 // Sementara sebelum tab verifikasi finance (Tahap 3): satu kunjungan bisa membawa Nota Gudang
 // + nota cabang, dan driver mengetik SATU angka uang diterima untuk semuanya (received_total).
@@ -113,10 +243,17 @@ export default function LaporanPengirimanPage() {
   // Verifikasi kas fisik cuma untuk tim kantor (Owner/HR/Finance) -- beda dari canView, karena
   // Kepala Gudang boleh LIHAT laporan tapi bukan yang pegang/hitung uang setoran driver.
   const [canVerify, setCanVerify] = useState(false)
+  const [datePreset, setDatePreset] = useState<DatePreset>('month')
   const [filterMonth, setFilterMonth] = useState(() => {
     const d = new Date()
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
   })
+  // Filter per tanggal (preset 'custom'). Default hari ini s/d hari ini.
+  const [customStart, setCustomStart] = useState(() => localDateStr(new Date()))
+  const [customEnd, setCustomEnd] = useState(() => localDateStr(new Date()))
+  // '' = semua mobil. Disaring di browser, jadi semua total di kartu ikut mobil yang dipilih.
+  const [filterVehicle, setFilterVehicle] = useState('')
+  const [vehicles, setVehicles] = useState<{ id: string; name: string; plate_number: string | null }[]>([])
   const [plans, setPlans] = useState<Plan[]>([])
   const [storesByPlan, setStoresByPlan] = useState<Record<string, PlanStore[]>>({})
   const [supplierTasksByPlan, setSupplierTasksByPlan] = useState<Record<string, PlanSupplierTask[]>>({})
@@ -130,17 +267,33 @@ export default function LaporanPengirimanPage() {
   const [detailModal, setDetailModal] = useState<'incident' | 'failed' | null>(null)
   const [visitDetail, setVisitDetail] = useState<{ id: string; trip: KunjunganTrip } | null>(null)
   const [message, setMessage] = useState<{ type: 'success' | 'error', text: string } | null>(null)
+  const [routes, setRoutes] = useState<{ id: string; name: string }[]>([])
+  const [correctionsByPlan, setCorrectionsByPlan] = useState<Record<string, RouteCorrection[]>>({})
+  const [routeEdit, setRouteEdit] = useState<RouteEdit | null>(null)
+  const [routeEditSaving, setRouteEditSaving] = useState(false)
+  const [belanjaRoutes, setBelanjaRoutes] = useState<{ id: string; name: string }[]>([])
+  const [supplierCorrByPlan, setSupplierCorrByPlan] = useState<Record<string, SupplierCorrection[]>>({})
+  const [supplierAdd, setSupplierAdd] = useState<SupplierAdd | null>(null)
+  const [supplierDel, setSupplierDel] = useState<{ task: PlanSupplierTask; plan: Plan; reason: string } | null>(null)
+  const [supplierSaving, setSupplierSaving] = useState(false)
+  const [forceClose, setForceClose] = useState<ForceClose | null>(null)
+  const [forceSaving, setForceSaving] = useState(false)
+  const [crewCorrByPlan, setCrewCorrByPlan] = useState<Record<string, CrewCorrection[]>>({})
+  const [crewEdit, setCrewEdit] = useState<CrewEdit | null>(null)
+  const [crewSaving, setCrewSaving] = useState(false)
+  const [drivers, setDrivers] = useState<{ id: string; full_name: string }[]>([])
+  const [helpers, setHelpers] = useState<{ id: string; full_name: string }[]>([])
 
   const fetchData = useCallback(async () => {
     setLoading(true)
-    const [year, month] = filterMonth.split('-').map(Number)
-    const startDate = `${filterMonth}-01`
-    const endDate = localDateStr(new Date(year, month, 0))
+    const { start: startDate, end: endDate } = presetRange(datePreset, filterMonth, customStart, customEnd)
 
     const { data: planData } = await supabase
       .from('logistics_delivery_plans')
       .select(`
         id, plan_date, status, box_photo_url, garage_photo_url, needs_refuel, refuel_amount, current_target_store_id,
+        vehicle_id, route_id, driver_id, helper_id, delivery_trip_id,
+        force_closed_by_name, force_closed_at, force_close_reason, force_close_summary,
         vehicles(name, plate_number),
         delivery_routes(name),
         driver:employees!logistics_delivery_plans_driver_id_fkey(full_name),
@@ -198,7 +351,7 @@ export default function LaporanPengirimanPage() {
       setStoresByPlan(grouped)
 
       const { data: taskData } = await supabase.from('logistics_plan_supplier_tasks')
-        .select('id, plan_id, status, notes, proof_photo_url, resolved_at, delivery_routes(name)')
+        .select('id, plan_id, status, notes, proof_photo_url, resolved_at, office_reason, office_by_name, delivery_routes(name)')
         .in('plan_id', list.map(p => p.id)).order('created_at')
       const groupedTasks: Record<string, PlanSupplierTask[]> = {}
       ;(taskData as unknown as PlanSupplierTask[] || []).forEach(t => {
@@ -231,14 +384,51 @@ export default function LaporanPengirimanPage() {
       } else {
         setReturnItemsByReturn({})
       }
+
+      // Tabel migrasi 104 -- kalau belum dijalankan, query gagal dan cukup dianggap kosong.
+      const { data: corrData } = await supabase.from('logistics_route_corrections')
+        .select(`id, plan_id, old_driver_earning, new_driver_earning, old_helper_earning, new_helper_earning,
+          reason, corrected_by_name, corrected_at,
+          old_route:delivery_routes!logistics_route_corrections_old_route_id_fkey(name),
+          new_route:delivery_routes!logistics_route_corrections_new_route_id_fkey(name)`)
+        .in('plan_id', list.map(p => p.id)).order('corrected_at')
+      const groupedCorr: Record<string, RouteCorrection[]> = {}
+      ;((corrData as unknown as RouteCorrection[]) || []).forEach(c => { (groupedCorr[c.plan_id] ??= []).push(c) })
+      setCorrectionsByPlan(groupedCorr)
+
+      // Tabel migrasi 106 -- sama, kalau belum dijalankan cukup dianggap kosong.
+      const { data: supCorrData } = await supabase.from('logistics_supplier_task_corrections')
+        .select('id, plan_id, action, driver_earning, helper_earning, reason, corrected_by_name, corrected_at, delivery_routes(name)')
+        .in('plan_id', list.map(p => p.id)).order('corrected_at')
+      const groupedSupCorr: Record<string, SupplierCorrection[]> = {}
+      ;((supCorrData as unknown as SupplierCorrection[]) || []).forEach(c => { (groupedSupCorr[c.plan_id] ??= []).push(c) })
+      setSupplierCorrByPlan(groupedSupCorr)
+
+      // Tabel migrasi 110 -- sama, kalau belum dijalankan cukup dianggap kosong.
+      const { data: crewCorrData } = await supabase.from('logistics_crew_corrections')
+        .select(`id, plan_id, old_driver_earning, new_driver_earning, old_helper_earning, new_helper_earning,
+          reason, corrected_by_name, corrected_at,
+          old_vehicle:vehicles!logistics_crew_corrections_old_vehicle_id_fkey(name),
+          new_vehicle:vehicles!logistics_crew_corrections_new_vehicle_id_fkey(name),
+          old_driver:employees!logistics_crew_corrections_old_driver_id_fkey(full_name),
+          new_driver:employees!logistics_crew_corrections_new_driver_id_fkey(full_name),
+          old_helper:employees!logistics_crew_corrections_old_helper_id_fkey(full_name),
+          new_helper:employees!logistics_crew_corrections_new_helper_id_fkey(full_name)`)
+        .in('plan_id', list.map(p => p.id)).order('corrected_at')
+      const groupedCrewCorr: Record<string, CrewCorrection[]> = {}
+      ;((crewCorrData as unknown as CrewCorrection[]) || []).forEach(c => { (groupedCrewCorr[c.plan_id] ??= []).push(c) })
+      setCrewCorrByPlan(groupedCrewCorr)
     } else {
       setStoresByPlan({})
       setSupplierTasksByPlan({})
       setReturnsByPlan({})
       setReturnItemsByReturn({})
+      setCorrectionsByPlan({})
+      setSupplierCorrByPlan({})
+      setCrewCorrByPlan({})
     }
     setLoading(false)
-  }, [filterMonth, supabase])
+  }, [datePreset, filterMonth, customStart, customEnd, supabase])
 
   useEffect(() => {
     async function init() {
@@ -258,6 +448,43 @@ export default function LaporanPengirimanPage() {
   }, [supabase])
 
   useEffect(() => { fetchData() }, [fetchData])
+
+  useEffect(() => {
+    supabase.from('vehicles').select('id, name, plate_number').order('name')
+      .then(({ data }) => setVehicles(data || []))
+  }, [supabase])
+
+  useEffect(() => {
+    if (!canVerify) return
+    // Rute "Belanja X" adalah ritase supplier (tugas terpisah), bukan rute pengiriman toko.
+    supabase.from('delivery_routes').select('id, name').eq('is_active', true).not('name', 'ilike', 'Belanja%').order('name')
+      .then(({ data }) => setRoutes(data || []))
+    supabase.from('delivery_routes').select('id, name').eq('is_active', true).ilike('name', 'Belanja%').order('name')
+      .then(({ data }) => setBelanjaRoutes(data || []))
+
+    // Sama dengan dropdown Driver/Kenek di /logistik/rencana: driver = employee_type driver atau
+    // can_drive; kenek = karyawan Team Gudang (fallback semua permanent) + driver yang can_help.
+    async function loadCrew() {
+      const [{ data: drvData }, { data: allPerm }, { data: helperDrivers }] = await Promise.all([
+        supabase.from('employees').select('id, full_name')
+          .or('employee_type.eq.driver,can_drive.eq.true').eq('is_active', true).order('full_name'),
+        supabase.from('employees').select('id, full_name, departments(name)')
+          .eq('employee_type', 'permanent').eq('is_active', true).order('full_name'),
+        supabase.from('employees').select('id, full_name')
+          .eq('employee_type', 'driver').eq('can_help', true).eq('is_active', true).order('full_name'),
+      ])
+      setDrivers(drvData || [])
+      type PermRow = { id: string; full_name: string; departments: { name: string } | { name: string }[] | null }
+      const perm = (allPerm as unknown as PermRow[]) || []
+      const gudang = perm.filter(pw => {
+        const dept = Array.isArray(pw.departments) ? pw.departments[0] : pw.departments
+        return dept?.name === 'Team Gudang'
+      })
+      const base = (gudang.length > 0 ? gudang : perm).map(pw => ({ id: pw.id, full_name: pw.full_name }))
+      setHelpers([...base, ...(helperDrivers || [])])
+    }
+    loadCrew()
+  }, [canVerify, supabase])
 
   function toggleExpand(id: string) {
     setExpanded(prev => {
@@ -287,7 +514,127 @@ export default function LaporanPengirimanPage() {
     setVerifySaving(false)
   }
 
-  const allStores = Object.values(storesByPlan).flat()
+  async function openRouteEdit(p: Plan) {
+    const [{ data: trip }, { data: rates }] = await Promise.all([
+      p.delivery_trip_id
+        ? supabase.from('delivery_trips').select('has_helper, driver_earning, helper_earning, payment_status, helper_payment_status').eq('id', p.delivery_trip_id).maybeSingle()
+        : Promise.resolve({ data: null }),
+      supabase.from('driver_rate_configs').select('route_id, driver_rate_with_helper, driver_rate_without_helper, helper_rate').eq('vehicle_id', p.vehicle_id),
+    ])
+    setRouteEdit({ plan: p, newRouteId: '', reason: '', trip: trip as RouteEdit['trip'], rates: (rates as RouteEdit['rates']) || [] })
+  }
+
+  async function submitRouteEdit() {
+    if (!routeEdit) return
+    setRouteEditSaving(true)
+    const { data, error } = await supabase.rpc('emergency_change_plan_route', {
+      p_plan_id: routeEdit.plan.id, p_new_route_id: routeEdit.newRouteId, p_reason: routeEdit.reason.trim(),
+    })
+    setRouteEditSaving(false)
+    if (error) { showMessage('error', 'Gagal edit rute: ' + error.message); return }
+    const row = Array.isArray(data) ? data[0] : data
+    const newName = routes.find(r => r.id === routeEdit.newRouteId)?.name
+    showMessage('success', row?.new_driver_earning != null
+      ? `Rute diubah ke ${newName}. Upah driver jadi ${fmtRp(Number(row.new_driver_earning))}${routeEdit.trip?.has_helper ? `, kenek ${fmtRp(Number(row.new_helper_earning))}` : ''}.`
+      : `Rute diubah ke ${newName}. Upah dihitung dari rute ini saat trip selesai.`)
+    setRouteEdit(null)
+    await fetchData()
+  }
+
+  async function openSupplierAdd(p: Plan) {
+    const { data: rates } = await supabase.from('driver_rate_configs')
+      .select('route_id, driver_rate_with_helper, driver_rate_without_helper, helper_rate').eq('vehicle_id', p.vehicle_id)
+    setSupplierAdd({ plan: p, routeId: '', reason: '', rates: (rates as SupplierAdd['rates']) || [] })
+  }
+
+  async function submitSupplierAdd() {
+    if (!supplierAdd) return
+    setSupplierSaving(true)
+    const { data, error } = await supabase.rpc('office_add_supplier_task', {
+      p_plan_id: supplierAdd.plan.id, p_route_id: supplierAdd.routeId, p_reason: supplierAdd.reason.trim(),
+    })
+    setSupplierSaving(false)
+    if (error) { showMessage('error', 'Gagal menambah susulan belanja: ' + error.message); return }
+    const row = Array.isArray(data) ? data[0] : data
+    const name = belanjaRoutes.find(r => r.id === supplierAdd.routeId)?.name
+    showMessage('success', `Susulan "${name}" tercatat. Upah driver ${fmtRp(Number(row?.driver_earning ?? 0))}${supplierAdd.plan.helper ? `, kenek ${fmtRp(Number(row?.helper_earning ?? 0))}` : ''}.`
+      + (row?.week_already_paid ? ' ⚠ Minggu gajian trip ini sudah ada yang dibayar — upah susulan masih BELUM DIBAYAR, cek di Gaji Driver.' : ''))
+    setSupplierAdd(null)
+    await fetchData()
+  }
+
+  async function openForceClose(p: Plan) {
+    const { data: rate } = await supabase.from('driver_rate_configs')
+      .select('driver_rate_with_helper, driver_rate_without_helper, helper_rate')
+      .eq('vehicle_id', p.vehicle_id).eq('route_id', p.route_id).limit(1).maybeSingle()
+    setForceClose({ plan: p, reason: '', pendingKind: 'kirim_besok', payWage: true, rate: rate as ForceClose['rate'] })
+  }
+
+  async function submitForceClose() {
+    if (!forceClose) return
+    setForceSaving(true)
+    const { data, error } = await supabase.rpc('office_force_complete_plan', {
+      p_plan_id: forceClose.plan.id, p_reason: forceClose.reason.trim(),
+      p_pending_kind: forceClose.pendingKind, p_pay_wage: forceClose.payWage,
+    })
+    setForceSaving(false)
+    if (error) { showMessage('error', 'Gagal tutup paksa: ' + error.message); return }
+    const row = Array.isArray(data) ? data[0] : data
+    showMessage('success', forceClose.payWage
+      ? `Trip ditutup paksa. Upah driver ${fmtRp(Number(row?.driver_earning ?? 0))}${forceClose.plan.helper ? `, kenek ${fmtRp(Number(row?.helper_earning ?? 0))}` : ''} tercatat.`
+      : 'Trip ditutup paksa tanpa upah ritase.')
+    setForceClose(null)
+    await fetchData()
+  }
+
+  async function openCrewEdit(p: Plan) {
+    const { data: taskRows } = await supabase.from('logistics_plan_supplier_tasks')
+      .select('delivery_trip_id').eq('plan_id', p.id).not('delivery_trip_id', 'is', null)
+    const tripIds = [p.delivery_trip_id, ...((taskRows || []).map(t => t.delivery_trip_id as string))].filter(Boolean) as string[]
+    const { data: trips } = tripIds.length > 0
+      ? await supabase.from('delivery_trips').select('route_id, has_helper, driver_earning, helper_earning, payment_status, helper_payment_status').in('id', tripIds)
+      : { data: [] }
+    const routeIds = [...new Set([p.route_id, ...((trips || []).map(t => t.route_id as string))])]
+    const { data: rates } = await supabase.from('driver_rate_configs')
+      .select('vehicle_id, route_id, driver_rate_with_helper, driver_rate_without_helper, helper_rate').in('route_id', routeIds)
+    setCrewEdit({
+      plan: p, vehicleId: p.vehicle_id, driverId: p.driver_id, helperId: p.helper_id ?? '', reason: '',
+      trips: (trips as CrewEdit['trips']) || [], rates: (rates as CrewEdit['rates']) || [],
+    })
+  }
+
+  async function submitCrewEdit() {
+    if (!crewEdit) return
+    setCrewSaving(true)
+    const { data, error } = await supabase.rpc('office_change_plan_crew', {
+      p_plan_id: crewEdit.plan.id, p_vehicle_id: crewEdit.vehicleId, p_driver_id: crewEdit.driverId,
+      p_helper_id: crewEdit.helperId || null, p_reason: crewEdit.reason.trim(),
+    })
+    setCrewSaving(false)
+    if (error) { showMessage('error', 'Gagal koreksi mobil/driver/kenek: ' + error.message); return }
+    const row = Array.isArray(data) ? data[0] : data
+    showMessage('success', row?.new_driver_earning != null
+      ? `Koreksi tersimpan. Upah driver jadi ${fmtRp(Number(row.new_driver_earning))}${crewEdit.helperId ? `, kenek ${fmtRp(Number(row.new_helper_earning ?? 0))}` : ''} (${row.trips_updated} ritase).`
+      : 'Koreksi tersimpan. Upah dihitung saat trip selesai.')
+    setCrewEdit(null)
+    await fetchData()
+  }
+
+  async function submitSupplierDel() {
+    if (!supplierDel) return
+    setSupplierSaving(true)
+    const { error } = await supabase.rpc('office_delete_supplier_task', { p_task_id: supplierDel.task.id, p_reason: supplierDel.reason.trim() })
+    setSupplierSaving(false)
+    if (error) { showMessage('error', 'Gagal menghapus belanja: ' + error.message); return }
+    showMessage('success', `Belanja "${supplierDel.task.delivery_routes?.name}" dihapus beserta upahnya.`)
+    setSupplierDel(null)
+    await fetchData()
+  }
+
+  // Semua angka di bawah dihitung dari trip yang lolos filter mobil -- jadi total uang, nota,
+  // piutang, kejadian, dan gagal kirim ikut menyesuaikan mobil yang dipilih.
+  const filteredPlans = filterVehicle ? plans.filter(p => p.vehicle_id === filterVehicle) : plans
+  const allStores = filteredPlans.flatMap(p => storesByPlan[p.id] ?? [])
   const cashStores = allStores.filter(s => s.payment_method === 'cash')
   const totalCash = cashStores.reduce((sum, s) => sum + reported(s), 0)
   const totalTransfer = allStores.filter(s => s.payment_method === 'transfer').length
@@ -319,7 +666,7 @@ export default function LaporanPengirimanPage() {
   const totalSelisihKas = verifiedReceived - verifiedReported
   const unverifiedAmount = sumReported(unverifiedStores)
   const unverifiedPlanIds = new Set(unverifiedStores.map(s => s.plan_id))
-  const visiblePlans = onlyUnverified ? plans.filter(p => unverifiedPlanIds.has(p.id)) : plans
+  const visiblePlans = onlyUnverified ? filteredPlans.filter(p => unverifiedPlanIds.has(p.id)) : filteredPlans
 
   // Rincian kartu Kejadian / Gagal Kirim: satu baris per toko, lengkap dengan trip, keterangan, dan foto.
   const planById = new Map(plans.map(p => [p.id, p]))
@@ -339,6 +686,16 @@ export default function LaporanPengirimanPage() {
     d.setMonth(d.getMonth() - i)
     return { value: `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`, label: d.toLocaleDateString('id-ID', { month: 'long', year: 'numeric' }) }
   })
+
+  const range = presetRange(datePreset, filterMonth, customStart, customEnd)
+  const vehicleName = vehicles.find(v => v.id === filterVehicle)?.name
+  const rangeText = range.start === range.end ? fmtTgl(range.start) : `${fmtTgl(range.start)} – ${fmtTgl(range.end)}`
+  const periodLabel = (datePreset === 'pickMonth'
+    ? monthOptions.find(m => m.value === filterMonth)?.label ?? filterMonth
+    : datePreset === 'custom'
+      ? `Tanggal ${rangeText}`
+      : `${DATE_PRESETS.find(d => d.value === datePreset)?.label} (${rangeText})`)
+    + (vehicleName ? ` · ${vehicleName}` : '')
 
   return (
     <div>
@@ -361,10 +718,47 @@ export default function LaporanPengirimanPage() {
         <>
           <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-4 mb-4">
             <label className="block text-xs text-slate-500 mb-1">Periode</label>
-            <select value={filterMonth} onChange={e => setFilterMonth(e.target.value)}
+            <div className="flex flex-wrap items-center gap-2">
+              {DATE_PRESETS.map(d => (
+                <button key={d.value} type="button" onClick={() => setDatePreset(d.value)}
+                  className={`px-3 py-1.5 rounded-lg text-sm font-medium border transition ${datePreset === d.value ? 'bg-blue-600 border-blue-600 text-white' : 'bg-white border-slate-300 text-slate-600 hover:bg-slate-50'}`}>
+                  {d.label}
+                </button>
+              ))}
+              <select value={datePreset === 'pickMonth' ? filterMonth : ''}
+                onChange={e => { if (e.target.value) { setFilterMonth(e.target.value); setDatePreset('pickMonth') } }}
+                className={`px-3 py-1.5 border rounded-lg text-sm bg-white outline-none ${datePreset === 'pickMonth' ? 'border-blue-600 text-blue-700 font-medium' : 'border-slate-300 text-slate-600'}`}>
+                <option value="">Pilih bulan lain…</option>
+                {monthOptions.map(m => <option key={m.value} value={m.value}>{m.label}</option>)}
+              </select>
+              <button type="button" onClick={() => setDatePreset('custom')}
+                className={`px-3 py-1.5 rounded-lg text-sm font-medium border transition ${datePreset === 'custom' ? 'bg-blue-600 border-blue-600 text-white' : 'bg-white border-slate-300 text-slate-600 hover:bg-slate-50'}`}>
+                Pilih tanggal
+              </button>
+            </div>
+            {datePreset === 'custom' && (
+              <div className="flex flex-wrap items-end gap-2 mt-2">
+                <div>
+                  <label className="block text-xs text-slate-500 mb-1">Dari</label>
+                  <input type="date" value={customStart} max={customEnd || undefined}
+                    onChange={e => { if (e.target.value) setCustomStart(e.target.value) }}
+                    className="px-3 py-1.5 border border-slate-300 rounded-lg text-sm bg-white outline-none focus:border-blue-600" />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-500 mb-1">Sampai</label>
+                  <input type="date" value={customEnd} min={customStart || undefined}
+                    onChange={e => { if (e.target.value) setCustomEnd(e.target.value) }}
+                    className="px-3 py-1.5 border border-slate-300 rounded-lg text-sm bg-white outline-none focus:border-blue-600" />
+                </div>
+              </div>
+            )}
+            <label className="block text-xs text-slate-500 mt-3 mb-1">Mobil</label>
+            <select value={filterVehicle} onChange={e => setFilterVehicle(e.target.value)}
               className="w-full sm:w-64 px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white outline-none">
-              {monthOptions.map(m => <option key={m.value} value={m.value}>{m.label}</option>)}
+              <option value="">Semua mobil</option>
+              {vehicles.map(v => <option key={v.id} value={v.id}>{v.name}{v.plate_number ? ` (${v.plate_number})` : ''}</option>)}
             </select>
+            <p className="text-xs text-slate-500 mt-2">Menampilkan: <span className="font-medium text-slate-700">{periodLabel}</span> · {filteredPlans.length} trip</p>
             {canVerify && (
               <label className="mt-3 flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
                 <input type="checkbox" checked={onlyUnverified} onChange={e => setOnlyUnverified(e.target.checked)} className="rounded" />
@@ -468,7 +862,9 @@ export default function LaporanPengirimanPage() {
             <div className="text-center py-12 text-slate-500 text-sm">Memuat...</div>
           ) : visiblePlans.length === 0 ? (
             <div className="bg-white rounded-xl border border-slate-200 p-8 text-center text-slate-500 text-sm">
-              {plans.length === 0 ? 'Belum ada trip selesai di periode ini.' : 'Semua uang tunai di periode ini sudah diverifikasi. 👍'}
+              {filteredPlans.length === 0
+                ? (vehicleName ? `Belum ada trip ${vehicleName} di periode ini.` : 'Belum ada trip di periode ini.')
+                : 'Semua uang tunai di periode ini sudah diverifikasi. 👍'}
             </div>
           ) : (
             <div className="space-y-3">
@@ -496,6 +892,15 @@ export default function LaporanPengirimanPage() {
                             {(PLAN_STATUS_LABEL[p.status] ?? PLAN_STATUS_LABEL.ready).label}
                           </span>
                         </div>
+                        {(correctionsByPlan[p.id] ?? []).length > 0 && (
+                          <span className="inline-block mt-0.5 text-[11px] px-2 py-0.5 rounded bg-rose-100 text-rose-700 font-semibold">⚠️ Rute dikoreksi kantor</span>
+                        )}
+                        {(crewCorrByPlan[p.id] ?? []).length > 0 && (
+                          <span className="inline-block mt-0.5 ml-1 text-[11px] px-2 py-0.5 rounded bg-indigo-100 text-indigo-700 font-semibold">✏️ Mobil/Driver dikoreksi kantor</span>
+                        )}
+                        {p.force_closed_at && (
+                          <span className="inline-block mt-0.5 ml-1 text-[11px] px-2 py-0.5 rounded bg-slate-800 text-white font-semibold">⛔ Ditutup paksa kantor</span>
+                        )}
                         <p className="text-xs text-slate-500">{new Date(p.plan_date).toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' })} · {p.driver?.full_name}{p.helper?.full_name ? ` / ${p.helper.full_name}` : ''} · {stores.length} toko</p>
                         {canVerify && planCash.length > 0 && (
                           <div className="flex flex-wrap gap-1.5 mt-1.5">
@@ -516,6 +921,100 @@ export default function LaporanPengirimanPage() {
                     </button>
                     {isOpen && (
                       <div className="border-t border-slate-100 divide-y divide-slate-50">
+                        {(canVerify || (correctionsByPlan[p.id] ?? []).length > 0 || (supplierCorrByPlan[p.id] ?? []).length > 0 || (crewCorrByPlan[p.id] ?? []).length > 0 || p.force_closed_at) && (
+                          <div className="px-4 py-2.5">
+                            {p.force_closed_at && (
+                              <div className="text-xs text-slate-800 bg-slate-100 border border-slate-300 rounded-lg px-3 py-2 mb-2">
+                                <p className="font-semibold">⛔ Trip ditutup paksa kantor</p>
+                                {p.force_close_summary && <p className="mt-0.5">{p.force_close_summary}</p>}
+                                <p className="mt-0.5">Alasan: {p.force_close_reason}</p>
+                                <p className="mt-0.5 text-slate-500">
+                                  oleh {p.force_closed_by_name ?? '-'} · {new Date(p.force_closed_at).toLocaleString('id-ID', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                                </p>
+                              </div>
+                            )}
+                            {(correctionsByPlan[p.id] ?? []).map(c => (
+                              <div key={c.id} className="text-xs text-rose-800 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2 mb-2">
+                                <p className="font-semibold">⚠️ Edit darurat rute: {c.old_route?.name ?? '-'} → {c.new_route?.name ?? '-'}</p>
+                                {c.new_driver_earning != null && (
+                                  <p className="mt-0.5">
+                                    Upah driver {fmtRp(Number(c.old_driver_earning ?? 0))} → {fmtRp(Number(c.new_driver_earning))}
+                                    {(Number(c.old_helper_earning ?? 0) > 0 || Number(c.new_helper_earning ?? 0) > 0) && <> · kenek {fmtRp(Number(c.old_helper_earning ?? 0))} → {fmtRp(Number(c.new_helper_earning ?? 0))}</>}
+                                  </p>
+                                )}
+                                <p className="mt-0.5">Alasan: {c.reason}</p>
+                                <p className="mt-0.5 text-rose-600">
+                                  oleh {c.corrected_by_name ?? '-'} · {new Date(c.corrected_at).toLocaleString('id-ID', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                                </p>
+                              </div>
+                            ))}
+                            {(crewCorrByPlan[p.id] ?? []).map(c => {
+                              const changes = [
+                                c.old_vehicle?.name !== c.new_vehicle?.name && `Mobil ${c.old_vehicle?.name ?? '-'} → ${c.new_vehicle?.name ?? '-'}`,
+                                c.old_driver?.full_name !== c.new_driver?.full_name && `Driver ${c.old_driver?.full_name ?? '-'} → ${c.new_driver?.full_name ?? '-'}`,
+                                c.old_helper?.full_name !== c.new_helper?.full_name && `Kenek ${c.old_helper?.full_name ?? 'tanpa kenek'} → ${c.new_helper?.full_name ?? 'tanpa kenek'}`,
+                              ].filter(Boolean)
+                              return (
+                                <div key={c.id} className="text-xs text-indigo-900 bg-indigo-50 border border-indigo-200 rounded-lg px-3 py-2 mb-2">
+                                  <p className="font-semibold">✏️ Koreksi: {changes.join(' · ')}</p>
+                                  {c.new_driver_earning != null && (
+                                    <p className="mt-0.5">
+                                      Upah driver {fmtRp(Number(c.old_driver_earning ?? 0))} → {fmtRp(Number(c.new_driver_earning))}
+                                      {(Number(c.old_helper_earning ?? 0) > 0 || Number(c.new_helper_earning ?? 0) > 0) && <> · kenek {fmtRp(Number(c.old_helper_earning ?? 0))} → {fmtRp(Number(c.new_helper_earning ?? 0))}</>}
+                                    </p>
+                                  )}
+                                  <p className="mt-0.5">Alasan: {c.reason}</p>
+                                  <p className="mt-0.5 text-indigo-600">
+                                    oleh {c.corrected_by_name ?? '-'} · {new Date(c.corrected_at).toLocaleString('id-ID', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                                  </p>
+                                </div>
+                              )
+                            })}
+                            {(supplierCorrByPlan[p.id] ?? []).map(c => (
+                              <div key={c.id} className="text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 mb-2">
+                                <p className="font-semibold">🛒 {c.action === 'tambah' ? 'Susulan belanja' : 'Belanja dihapus'}: {c.delivery_routes?.name ?? '-'}</p>
+                                {c.driver_earning != null && (
+                                  <p className="mt-0.5">
+                                    Upah driver {c.action === 'hapus' ? '−' : '+'}{fmtRp(Number(c.driver_earning))}
+                                    {Number(c.helper_earning ?? 0) > 0 && <> · kenek {c.action === 'hapus' ? '−' : '+'}{fmtRp(Number(c.helper_earning))}</>}
+                                  </p>
+                                )}
+                                <p className="mt-0.5">Alasan: {c.reason}</p>
+                                <p className="mt-0.5 text-amber-700">
+                                  oleh {c.corrected_by_name ?? '-'} · {new Date(c.corrected_at).toLocaleString('id-ID', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                                </p>
+                              </div>
+                            ))}
+                            {canVerify && (
+                              <div className="flex flex-wrap gap-2">
+                                <button type="button" onClick={() => openRouteEdit(p)}
+                                  className="text-xs px-2.5 py-1 border border-rose-300 bg-rose-50 text-rose-700 hover:bg-rose-100 rounded-lg font-medium transition">
+                                  ⚠️ Edit Darurat Rute
+                                </button>
+                                <button type="button" onClick={() => openCrewEdit(p)}
+                                  className="text-xs px-2.5 py-1 border border-indigo-300 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 rounded-lg font-medium transition">
+                                  ✏️ Koreksi Mobil/Driver/Kenek
+                                </button>
+                                {/* Trip Selesai sudah hilang dari HP driver -- belanja yang lupa dilaporkan
+                                    cuma bisa disusulkan kantor dari sini (trip yang masih jalan: lewat Rencana). */}
+                                {p.status === 'completed' && (
+                                  <button type="button" onClick={() => openSupplierAdd(p)}
+                                    className="text-xs px-2.5 py-1 border border-amber-300 bg-amber-50 text-amber-700 hover:bg-amber-100 rounded-lg font-medium transition">
+                                    🛒 Susulan Belanja
+                                  </button>
+                                )}
+                                {/* Trip cuma bisa Selesai lewat HP driver -- kalau HP rusak / lupa ditutup,
+                                    trip tersangkut dan upahnya tidak pernah tercatat. */}
+                                {(p.status === 'departed' || p.status === 'closing') && (
+                                  <button type="button" onClick={() => openForceClose(p)}
+                                    className="text-xs px-2.5 py-1 border border-slate-400 bg-slate-100 text-slate-800 hover:bg-slate-200 rounded-lg font-medium transition">
+                                    ⛔ Tutup Paksa Trip
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )}
                         {(p.box_photo_url || p.garage_photo_url) && (
                           <div className="px-4 py-2.5">
                             <p className="text-xs font-semibold text-slate-500 uppercase mb-2">
@@ -548,6 +1047,9 @@ export default function LaporanPengirimanPage() {
                                   <span className="flex-1 text-slate-700">
                                     {t.delivery_routes?.name}
                                     {t.notes && <span className="text-slate-400"> — {t.notes}</span>}
+                                    {t.office_reason && (
+                                      <span className="block text-[11px] text-amber-700">📝 Susulan kantor ({t.office_by_name ?? '-'}): {t.office_reason}</span>
+                                    )}
                                   </span>
                                   {t.resolved_at && (
                                     <span className="text-[10px] text-slate-400 font-medium whitespace-nowrap">🕐 {fmtJam(t.resolved_at)}</span>
@@ -561,6 +1063,10 @@ export default function LaporanPengirimanPage() {
                                     )
                                   ) : (
                                     <span className="text-xs px-2 py-0.5 rounded bg-slate-100 text-slate-500 font-medium shrink-0">Belum Diproses</span>
+                                  )}
+                                  {canVerify && (
+                                    <button type="button" onClick={() => setSupplierDel({ task: t, plan: p, reason: '' })} title="Hapus belanja ini beserta upahnya"
+                                      className="text-[11px] text-red-600 hover:underline shrink-0">Hapus</button>
                                   )}
                                 </div>
                               ))}
@@ -763,7 +1269,7 @@ export default function LaporanPengirimanPage() {
                 <h2 className="text-base font-bold text-slate-800">
                   {detailModal === 'incident' ? 'Rincian Kejadian (Salah Muat / Retur / Barang Lebih)' : 'Rincian Gagal Kirim'}
                 </h2>
-                <p className="text-xs text-slate-500">{detailStores.length} toko · periode {monthOptions.find(m => m.value === filterMonth)?.label}</p>
+                <p className="text-xs text-slate-500">{detailStores.length} toko · {periodLabel}</p>
               </div>
               <button onClick={() => setDetailModal(null)} aria-label="Tutup" className="text-slate-400 hover:text-slate-700 text-xl leading-none">✕</button>
             </div>
@@ -821,6 +1327,355 @@ export default function LaporanPengirimanPage() {
                   </div>
                 )
               })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {routeEdit && (() => {
+        const { plan, trip } = routeEdit
+        const rate = routeEdit.rates.find(r => r.route_id === routeEdit.newRouteId)
+        const newDriver = rate && trip ? Number(trip.has_helper ? rate.driver_rate_with_helper : rate.driver_rate_without_helper) : 0
+        const newHelper = rate && trip ? Number(trip.has_helper ? rate.helper_rate : 0) : 0
+        const diff = trip ? newDriver + newHelper - Number(trip.driver_earning) - Number(trip.helper_earning) : 0
+        const paid = !!trip && (trip.payment_status === 'paid' || trip.helper_payment_status === 'paid')
+        const canSubmit = !!routeEdit.newRouteId && !!rate && routeEdit.reason.trim().length >= 5 && !paid && !routeEditSaving
+        return (
+          <div className="fixed inset-0 bg-slate-900/50 z-50 flex items-center justify-center p-4" onClick={() => !routeEditSaving && setRouteEdit(null)}>
+            <div className="bg-white rounded-xl shadow-xl border border-slate-200 w-full max-w-md max-h-[90vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
+              <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-slate-100">
+                <div>
+                  <h2 className="text-base font-bold text-slate-800">⚠️ Edit Darurat Rute</h2>
+                  <p className="text-xs text-slate-500">
+                    {new Date(plan.plan_date).toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' })} · {plan.vehicles?.name} · {plan.driver?.full_name}{plan.helper?.full_name ? ` / ${plan.helper.full_name}` : ''}
+                  </p>
+                </div>
+                <button onClick={() => setRouteEdit(null)} aria-label="Tutup" className="text-slate-400 hover:text-slate-700 text-xl leading-none">✕</button>
+              </div>
+              <div className="px-5 py-4 space-y-3 text-sm">
+                <p className="text-xs text-slate-600 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                  Untuk trip yang jalannya tidak sesuai rute di rencana. Rute diganti ke rute sebenarnya dan upah ritase driver/kenek dihitung ulang dari tarif rute itu. Perubahan tercatat beserta alasannya.
+                </p>
+                <div>
+                  <p className="text-xs text-slate-500">Rute sekarang</p>
+                  <p className="font-semibold text-slate-800">{plan.delivery_routes?.name ?? '-'}</p>
+                  {trip ? (
+                    <p className="text-xs text-slate-500">Upah driver {fmtRp(Number(trip.driver_earning))}{trip.has_helper ? ` · kenek ${fmtRp(Number(trip.helper_earning))}` : ''}</p>
+                  ) : (
+                    <p className="text-xs text-slate-500">Trip belum selesai — upah belum tercatat, nanti dihitung dari rute baru.</p>
+                  )}
+                </div>
+                {paid && (
+                  <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                    Upah trip ini sudah dibayar, jadi rute tidak bisa diedit dari sini. Koreksi lewat Penggajian Driver.
+                  </p>
+                )}
+                <div>
+                  <label className="block text-xs text-slate-500 mb-1">Rute sebenarnya</label>
+                  <select value={routeEdit.newRouteId} onChange={e => setRouteEdit({ ...routeEdit, newRouteId: e.target.value })} disabled={paid}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white outline-none">
+                    <option value="">— Pilih rute —</option>
+                    {routes.filter(r => r.id !== plan.route_id).map(r => (
+                      <option key={r.id} value={r.id}>{r.name}{routeEdit.rates.some(x => x.route_id === r.id) ? '' : ' (tarif belum disetup)'}</option>
+                    ))}
+                  </select>
+                  {routeEdit.newRouteId && !rate && (
+                    <p className="text-xs text-red-600 mt-1">Tarif {plan.vehicles?.name} untuk rute ini belum disetup di Penggajian › Tarif &amp; Mobil Driver.</p>
+                  )}
+                  {rate && trip && (
+                    <p className="text-xs text-slate-700 mt-1">
+                      Upah baru: driver <b>{fmtRp(newDriver)}</b>{trip.has_helper && <> · kenek <b>{fmtRp(newHelper)}</b></>}{' '}
+                      (<span className={diff >= 0 ? 'text-green-700' : 'text-red-600'}>{diff >= 0 ? '+' : '−'}{fmtRp(Math.abs(diff))}</span>)
+                    </p>
+                  )}
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-500 mb-1">Alasan (wajib)</label>
+                  <textarea value={routeEdit.reason} onChange={e => setRouteEdit({ ...routeEdit, reason: e.target.value })} rows={3} disabled={paid}
+                    placeholder="Mis. toko di Garut dialihkan, mobil jalan ke Tasik Kota"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm outline-none" />
+                </div>
+              </div>
+              <div className="flex justify-end gap-2 px-5 py-3 border-t border-slate-100">
+                <button onClick={() => setRouteEdit(null)} disabled={routeEditSaving} className="px-3 py-1.5 text-sm text-slate-600 hover:underline">Batal</button>
+                <button onClick={submitRouteEdit} disabled={!canSubmit}
+                  className="px-3 py-1.5 text-sm font-medium bg-rose-600 hover:bg-rose-700 text-white rounded-lg transition disabled:opacity-50">
+                  {routeEditSaving ? 'Menyimpan...' : 'Simpan Edit Rute'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )
+      })()}
+
+      {supplierAdd && (() => {
+        const { plan } = supplierAdd
+        const rate = supplierAdd.rates.find(r => r.route_id === supplierAdd.routeId)
+        const hasHelper = !!plan.helper
+        const canSubmit = !!supplierAdd.routeId && !!rate && supplierAdd.reason.trim().length >= 5 && !supplierSaving
+        return (
+          <div className="fixed inset-0 bg-slate-900/50 z-50 flex items-center justify-center p-4" onClick={() => !supplierSaving && setSupplierAdd(null)}>
+            <div className="bg-white rounded-xl shadow-xl border border-slate-200 w-full max-w-md max-h-[90vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
+              <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-slate-100">
+                <div>
+                  <h2 className="text-base font-bold text-slate-800">🛒 Susulan Belanja Supplier</h2>
+                  <p className="text-xs text-slate-500">
+                    {new Date(plan.plan_date).toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' })} · {plan.vehicles?.name} · {plan.driver?.full_name}{plan.helper?.full_name ? ` / ${plan.helper.full_name}` : ''}
+                  </p>
+                </div>
+                <button onClick={() => setSupplierAdd(null)} aria-label="Tutup" className="text-slate-400 hover:text-slate-700 text-xl leading-none">✕</button>
+              </div>
+              <div className="px-5 py-4 space-y-3 text-sm">
+                <p className="text-xs text-slate-600 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                  Untuk belanja yang benar-benar dikerjakan di trip ini tapi tidak tercatat (lupa dilaporkan driver / tidak ada di rencana). Upah ritase belanja dicatat ke tanggal trip ini dan tercatat beserta alasannya.
+                </p>
+                <div>
+                  <label className="block text-xs text-slate-500 mb-1">Rute belanja</label>
+                  <select value={supplierAdd.routeId} onChange={e => setSupplierAdd({ ...supplierAdd, routeId: e.target.value })}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white outline-none">
+                    <option value="">— Pilih rute belanja —</option>
+                    {belanjaRoutes.map(r => (
+                      <option key={r.id} value={r.id}>{r.name}{supplierAdd.rates.some(x => x.route_id === r.id) ? '' : ' (tarif belum disetup)'}</option>
+                    ))}
+                  </select>
+                  {supplierAdd.routeId && !rate && (
+                    <p className="text-xs text-red-600 mt-1">Tarif {plan.vehicles?.name} untuk rute ini belum disetup di Penggajian › Tarif &amp; Mobil Driver.</p>
+                  )}
+                  {rate && (
+                    <p className="text-xs text-slate-700 mt-1">
+                      Upah: driver <b>{fmtRp(Number(hasHelper ? rate.driver_rate_with_helper : rate.driver_rate_without_helper))}</b>
+                      {hasHelper && <> · kenek <b>{fmtRp(Number(rate.helper_rate))}</b></>}
+                    </p>
+                  )}
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-500 mb-1">Alasan (wajib)</label>
+                  <textarea value={supplierAdd.reason} onChange={e => setSupplierAdd({ ...supplierAdd, reason: e.target.value })} rows={3}
+                    placeholder="Mis. driver lupa lapor belanja Aina, nota sudah dicek kantor"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm outline-none" />
+                </div>
+              </div>
+              <div className="flex justify-end gap-2 px-5 py-3 border-t border-slate-100">
+                <button onClick={() => setSupplierAdd(null)} disabled={supplierSaving} className="px-3 py-1.5 text-sm text-slate-600 hover:underline">Batal</button>
+                <button onClick={submitSupplierAdd} disabled={!canSubmit}
+                  className="px-3 py-1.5 text-sm font-medium bg-amber-600 hover:bg-amber-700 text-white rounded-lg transition disabled:opacity-50">
+                  {supplierSaving ? 'Menyimpan...' : 'Simpan Susulan'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )
+      })()}
+
+      {forceClose && (() => {
+        const { plan, rate } = forceClose
+        const pendingStores = (storesByPlan[plan.id] ?? []).filter(s => s.status === 'pending')
+        const pendingTasks = (supplierTasksByPlan[plan.id] ?? []).filter(t => t.status === 'pending')
+        const openReturns = (returnsByPlan[plan.id] ?? []).filter(r => r.status === 'diambil')
+        const hasHelper = !!plan.helper
+        const canSubmit = forceClose.reason.trim().length >= 5 && (!forceClose.payWage || !!rate) && !forceSaving
+        return (
+          <div className="fixed inset-0 bg-slate-900/50 z-50 flex items-center justify-center p-4" onClick={() => !forceSaving && setForceClose(null)}>
+            <div className="bg-white rounded-xl shadow-xl border border-slate-200 w-full max-w-md max-h-[90vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
+              <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-slate-100">
+                <div>
+                  <h2 className="text-base font-bold text-slate-800">⛔ Tutup Paksa Trip</h2>
+                  <p className="text-xs text-slate-500">
+                    {new Date(plan.plan_date).toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' })} · {plan.vehicles?.name} — {plan.delivery_routes?.name} · {plan.driver?.full_name}{plan.helper?.full_name ? ` / ${plan.helper.full_name}` : ''}
+                  </p>
+                </div>
+                <button onClick={() => setForceClose(null)} aria-label="Tutup" className="text-slate-400 hover:text-slate-700 text-xl leading-none">✕</button>
+              </div>
+              <div className="px-5 py-4 space-y-3 text-sm">
+                <p className="text-xs text-slate-600 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                  Untuk trip yang tidak bisa ditutup driver (HP rusak, lupa Lapor Sampai Garasi, dll). Trip langsung jadi Selesai dan tidak bisa dibuka lagi. Semua tercatat beserta alasannya.
+                </p>
+                <div className="text-xs text-slate-700 space-y-1">
+                  <p className="font-semibold text-slate-500 uppercase">Yang akan terjadi</p>
+                  {pendingStores.length > 0 ? (
+                    <div>
+                      <p>• {pendingStores.length} toko belum diproses ({pendingStores.map(s => s.logistics_stores?.name).join(', ')}) ditandai:</p>
+                      <div className="flex gap-2 mt-1 ml-3">
+                        {(['kirim_besok', 'gagal'] as const).map(k => (
+                          <label key={k} className={`px-2.5 py-1 rounded-lg border cursor-pointer ${forceClose.pendingKind === k ? 'border-blue-600 bg-blue-50 text-blue-700 font-medium' : 'border-slate-300'}`}>
+                            <input type="radio" className="hidden" checked={forceClose.pendingKind === k} onChange={() => setForceClose({ ...forceClose, pendingKind: k })} />
+                            {k === 'kirim_besok' ? 'Kirim Besok' : 'Gagal'}
+                          </label>
+                        ))}
+                      </div>
+                      <p className="ml-3 mt-1 text-slate-500">{forceClose.pendingKind === 'kirim_besok' ? 'Surat jalan/paket kembali ke antrean untuk dikirim lagi.' : 'Surat jalan/paket masuk "perlu keputusan".'}</p>
+                    </div>
+                  ) : <p>• Semua toko sudah diproses.</p>}
+                  {pendingTasks.length > 0 && (
+                    <p>• {pendingTasks.length} tugas belanja belum diproses ({pendingTasks.map(t => t.delivery_routes?.name).join(', ')}) <b>dihapus</b>. Kalau ternyata dikerjakan, tambahkan lewat Susulan Belanja.</p>
+                  )}
+                  {openReturns.length > 0 && (
+                    <p>• {openReturns.length} retur yang masih dibawa ({openReturns.map(r => r.logistics_stores?.name).join(', ')}) ditandai selesai dengan catatan tutup paksa.</p>
+                  )}
+                </div>
+                <label className="flex items-start gap-2 cursor-pointer">
+                  <input type="checkbox" checked={forceClose.payWage} onChange={e => setForceClose({ ...forceClose, payWage: e.target.checked })} className="rounded mt-0.5" />
+                  <span>
+                    Catat upah ritase trip ini
+                    {rate ? (
+                      <span className="block text-xs text-slate-600">
+                        Driver <b>{fmtRp(Number(hasHelper ? rate.driver_rate_with_helper : rate.driver_rate_without_helper))}</b>
+                        {hasHelper && <> · kenek <b>{fmtRp(Number(rate.helper_rate))}</b></>}
+                      </span>
+                    ) : (
+                      <span className="block text-xs text-red-600">Tarif {plan.vehicles?.name} untuk rute ini belum disetup di Penggajian › Tarif &amp; Mobil Driver.</span>
+                    )}
+                    <span className="block text-xs text-slate-500">Hilangkan centang kalau trip ini ternyata tidak jalan.</span>
+                  </span>
+                </label>
+                <div>
+                  <label className="block text-xs text-slate-500 mb-1">Alasan (wajib)</label>
+                  <textarea value={forceClose.reason} onChange={e => setForceClose({ ...forceClose, reason: e.target.value })} rows={3}
+                    placeholder="Mis. HP driver rusak, sudah konfirmasi lewat telepon semua toko terkirim"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm outline-none" />
+                </div>
+              </div>
+              <div className="flex justify-end gap-2 px-5 py-3 border-t border-slate-100">
+                <button onClick={() => setForceClose(null)} disabled={forceSaving} className="px-3 py-1.5 text-sm text-slate-600 hover:underline">Batal</button>
+                <button onClick={submitForceClose} disabled={!canSubmit}
+                  className="px-3 py-1.5 text-sm font-medium bg-slate-800 hover:bg-slate-900 text-white rounded-lg transition disabled:opacity-50">
+                  {forceSaving ? 'Menyimpan...' : 'Tutup Paksa'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )
+      })()}
+
+      {crewEdit && (() => {
+        const { plan, trips } = crewEdit
+        const hasHelper = !!crewEdit.helperId
+        // Server menghitung ulang upah hanya kalau mobil berubah atau kenek ditambah/dihapus.
+        const recalc = crewEdit.vehicleId !== plan.vehicle_id || hasHelper !== !!plan.helper_id
+        const rateFor = (routeId: string) => crewEdit.rates.find(r => r.vehicle_id === crewEdit.vehicleId && r.route_id === routeId)
+        const missingRate = (crewEdit.vehicleId !== plan.vehicle_id && !rateFor(plan.route_id))
+          || (recalc && trips.some(t => !rateFor(t.route_id)))
+        const oldDriver = trips.reduce((s, t) => s + Number(t.driver_earning), 0)
+        const oldHelper = trips.reduce((s, t) => s + Number(t.helper_earning), 0)
+        const newDriver = recalc
+          ? trips.reduce((s, t) => { const r = rateFor(t.route_id); return s + Number(r ? (hasHelper ? r.driver_rate_with_helper : r.driver_rate_without_helper) : 0) }, 0)
+          : oldDriver
+        const newHelper = recalc
+          ? trips.reduce((s, t) => { const r = rateFor(t.route_id); return s + Number(r && hasHelper ? r.helper_rate : 0) }, 0)
+          : oldHelper
+        const paid = trips.some(t => t.payment_status === 'paid' || t.helper_payment_status === 'paid')
+        const unchanged = crewEdit.vehicleId === plan.vehicle_id && crewEdit.driverId === plan.driver_id && crewEdit.helperId === (plan.helper_id ?? '')
+        const sameCrew = !!crewEdit.helperId && crewEdit.helperId === crewEdit.driverId
+        const canSubmit = !!crewEdit.vehicleId && !!crewEdit.driverId && !unchanged && !sameCrew && !missingRate && !paid
+          && crewEdit.reason.trim().length >= 5 && !crewSaving
+        // Orang yang tercatat sekarang tetap muncul walau sudah tidak aktif / di luar daftar.
+        const driverOpts = drivers.some(d => d.id === plan.driver_id) ? drivers : [{ id: plan.driver_id, full_name: plan.driver?.full_name ?? '-' }, ...drivers]
+        const helperOpts = !plan.helper_id || helpers.some(h => h.id === plan.helper_id) ? helpers : [{ id: plan.helper_id, full_name: plan.helper?.full_name ?? '-' }, ...helpers]
+        return (
+          <div className="fixed inset-0 bg-slate-900/50 z-50 flex items-center justify-center p-4" onClick={() => !crewSaving && setCrewEdit(null)}>
+            <div className="bg-white rounded-xl shadow-xl border border-slate-200 w-full max-w-md max-h-[90vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
+              <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-slate-100">
+                <div>
+                  <h2 className="text-base font-bold text-slate-800">✏️ Koreksi Mobil/Driver/Kenek</h2>
+                  <p className="text-xs text-slate-500">
+                    {new Date(plan.plan_date).toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' })} · {plan.vehicles?.name} — {plan.delivery_routes?.name} · {plan.driver?.full_name}{plan.helper?.full_name ? ` / ${plan.helper.full_name}` : ''}
+                  </p>
+                </div>
+                <button onClick={() => setCrewEdit(null)} aria-label="Tutup" className="text-slate-400 hover:text-slate-700 text-xl leading-none">✕</button>
+              </div>
+              <div className="px-5 py-4 space-y-3 text-sm">
+                <p className="text-xs text-slate-600 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                  Untuk salah pilih mobil, driver, atau kenek. Upah ritase yang sudah tercatat (trip & belanja) ikut pindah ke orang yang benar; kalau mobil berubah atau kenek ditambah/dihapus, upah dihitung ulang dari tarif. Perubahan tercatat beserta alasannya.
+                </p>
+                {paid && (
+                  <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                    Upah trip ini sudah dibayar, jadi tidak bisa dikoreksi dari sini. Koreksi lewat Penggajian Driver.
+                  </p>
+                )}
+                <div>
+                  <label className="block text-xs text-slate-500 mb-1">Mobil</label>
+                  <select value={crewEdit.vehicleId} onChange={e => setCrewEdit({ ...crewEdit, vehicleId: e.target.value })} disabled={paid}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white outline-none">
+                    {vehicles.map(v => <option key={v.id} value={v.id}>{v.name}{v.plate_number ? ` (${v.plate_number})` : ''}</option>)}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-500 mb-1">Driver</label>
+                  <select value={crewEdit.driverId} onChange={e => setCrewEdit({ ...crewEdit, driverId: e.target.value })} disabled={paid}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white outline-none">
+                    {driverOpts.map(d => <option key={d.id} value={d.id}>{d.full_name}</option>)}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-500 mb-1">Kenek</label>
+                  <select value={crewEdit.helperId} onChange={e => setCrewEdit({ ...crewEdit, helperId: e.target.value })} disabled={paid}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white outline-none">
+                    <option value="">— Tanpa kenek —</option>
+                    {helperOpts.filter(h => h.id !== crewEdit.driverId).map(h => <option key={h.id} value={h.id}>{h.full_name}</option>)}
+                  </select>
+                  {sameCrew && <p className="text-xs text-red-600 mt-1">Driver dan Kenek tidak boleh orang yang sama.</p>}
+                </div>
+                {missingRate && (
+                  <p className="text-xs text-red-600">Tarif mobil ini untuk rute trip/belanja ini belum disetup di Penggajian › Tarif &amp; Mobil Driver.</p>
+                )}
+                {!unchanged && !missingRate && (
+                  trips.length > 0 ? (
+                    <p className="text-xs text-slate-700">
+                      Upah {trips.length > 1 ? `(${trips.length} ritase) ` : ''}driver {fmtRp(oldDriver)} → <b>{fmtRp(newDriver)}</b>
+                      {(oldHelper > 0 || newHelper > 0) && <> · kenek {fmtRp(oldHelper)} → <b>{fmtRp(newHelper)}</b></>}
+                    </p>
+                  ) : (
+                    <p className="text-xs text-slate-500">Trip belum selesai — upah belum tercatat, nanti dihitung dari data yang baru.</p>
+                  )
+                )}
+                <div>
+                  <label className="block text-xs text-slate-500 mb-1">Alasan (wajib)</label>
+                  <textarea value={crewEdit.reason} onChange={e => setCrewEdit({ ...crewEdit, reason: e.target.value })} rows={3} disabled={paid}
+                    placeholder="Mis. salah pilih driver di rencana, yang jalan sebenarnya Budi"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm outline-none" />
+                </div>
+              </div>
+              <div className="flex justify-end gap-2 px-5 py-3 border-t border-slate-100">
+                <button onClick={() => setCrewEdit(null)} disabled={crewSaving} className="px-3 py-1.5 text-sm text-slate-600 hover:underline">Batal</button>
+                <button onClick={submitCrewEdit} disabled={!canSubmit}
+                  className="px-3 py-1.5 text-sm font-medium bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg transition disabled:opacity-50">
+                  {crewSaving ? 'Menyimpan...' : 'Simpan Koreksi'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )
+      })()}
+
+      {supplierDel && (
+        <div className="fixed inset-0 bg-slate-900/50 z-50 flex items-center justify-center p-4" onClick={() => !supplierSaving && setSupplierDel(null)}>
+          <div className="bg-white rounded-xl shadow-xl border border-slate-200 w-full max-w-md" onClick={e => e.stopPropagation()}>
+            <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-slate-100">
+              <div>
+                <h2 className="text-base font-bold text-slate-800">Hapus Belanja &quot;{supplierDel.task.delivery_routes?.name}&quot;</h2>
+                <p className="text-xs text-slate-500">
+                  {new Date(supplierDel.plan.plan_date).toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' })} · {supplierDel.plan.vehicles?.name} · {supplierDel.plan.driver?.full_name}
+                </p>
+              </div>
+              <button onClick={() => setSupplierDel(null)} aria-label="Tutup" className="text-slate-400 hover:text-slate-700 text-xl leading-none">✕</button>
+            </div>
+            <div className="px-5 py-4 space-y-3 text-sm">
+              <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                Tugas belanja ini dan upah ritasenya (driver{supplierDel.plan.helper ? ' & kenek' : ''}) akan dihapus. Tidak bisa kalau upahnya sudah dibayar.
+              </p>
+              <div>
+                <label className="block text-xs text-slate-500 mb-1">Alasan (wajib)</label>
+                <textarea value={supplierDel.reason} onChange={e => setSupplierDel({ ...supplierDel, reason: e.target.value })} rows={3}
+                  placeholder="Mis. belanja tidak jadi, salah tekan selesai"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm outline-none" />
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 px-5 py-3 border-t border-slate-100">
+              <button onClick={() => setSupplierDel(null)} disabled={supplierSaving} className="px-3 py-1.5 text-sm text-slate-600 hover:underline">Batal</button>
+              <button onClick={submitSupplierDel} disabled={supplierDel.reason.trim().length < 5 || supplierSaving}
+                className="px-3 py-1.5 text-sm font-medium bg-red-600 hover:bg-red-700 text-white rounded-lg transition disabled:opacity-50">
+                {supplierSaving ? 'Menghapus...' : 'Hapus Belanja'}
+              </button>
             </div>
           </div>
         </div>

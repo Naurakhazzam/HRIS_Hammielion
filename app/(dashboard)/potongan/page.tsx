@@ -4,7 +4,10 @@ import { useState, useEffect } from 'react'
 import { createClient } from '@/lib/supabase/client'
 import { useRouter } from 'next/navigation'
 import { getCurrentPeriodRangeStr, rosterPeriodLabel } from '@/lib/rosterPeriod'
-import { calcEscalatingDeduction, IZIN_GROUP_MULTIPLIERS, ALPHA_GROUP_MULTIPLIERS, TRAINING_FLAT_MULTIPLIER, type EscalatingResult } from '@/lib/escalatingDeduction'
+import { type EscalatingResult } from '@/lib/escalatingDeduction'
+import { buildMultipliers, fetchPayrollRules, fmtMultiplier, DEFAULT_PAYROLL_RULES, type PayrollRules } from '@/lib/payrollRules'
+import { calcAbsence, calcProRataFactor, fetchHolidayDates, ABSENCE_ATTENDANCE_COLUMNS, DISCIPLINE_FEE_STATUSES, type AbsenceAttendance, type AbsenceResult } from '@/lib/payrollAbsence'
+import { todayLocalStr } from '@/lib/date'
 import { isPreviewModeClient, PREVIEW_EMPLOYEE_ID } from '@/lib/previewMode'
 
 const fmtRp = (v: number) => new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', maximumFractionDigits: 0 }).format(v)
@@ -20,7 +23,44 @@ type EmployeeRow = {
   branchName: string; departmentName: string
   base_salary: number; position_allowance: number; meal_allowance: number; special_allowance: number
   dailyRate: number; overtimeRate: number; overtimeEligible: boolean; isTraining: boolean
-  izin: EscalatingResult; alpha: EscalatingResult; sickDocDays: number
+  absence: AbsenceResult
+}
+
+type EmployeeFlags = { join_date: string | null; last_working_date?: string | null; employee_type: string | null; flat_salary: boolean | null; libur_compensation_applicable: boolean | null }
+
+// Status periode berjalan pakai rumus yang SAMA dengan slip gaji (lib/payrollAbsence.ts): jatah
+// libur 4 hari, libur terjadwal, izin mendadak, sakit+surat, & denda -- supaya angka di sini
+// tidak beda dengan slip yang nanti dibuat Finance.
+function absenceForPeriod(
+  period: { start: string; end: string }, dailyRate: number, emp: EmployeeFlags | null,
+  attendances: AbsenceAttendance[], rosterDayOffDates: string[], disciplineFeeTotal: number, holidayDates: string[],
+  rules: PayrollRules,
+): AbsenceResult {
+  const isTraining = emp?.employee_type === 'training'
+  const joinDate = emp?.join_date ?? null
+  const lastWorkingDate = emp?.last_working_date ?? null
+  return calcAbsence({
+    dailyRate, firstDay: period.start, lastDay: period.end, today: todayLocalStr(), joinDate, lastWorkingDate,
+    attendances, rosterDayOffDates, holidayDates, isTraining,
+    proRataFactor: calcProRataFactor(joinDate, lastWorkingDate, period.start, period.end),
+    flatSalary: emp?.flat_salary === true, liburCompApplicable: emp?.libur_compensation_applicable !== false,
+    disciplineFeeTotal, rules,
+  })
+}
+
+function MultiplierTable({ tiers, dailyRate, isTraining, head, rowClass }: { tiers: number[]; dailyRate: number; isTraining: boolean; head: string; rowClass: string }) {
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full text-sm border-collapse">
+        <thead><tr className={head}><th className="px-3 py-1.5 text-left">Hari ke- (akumulasi)</th><th className="px-3 py-1.5 text-left">Pengali</th><th className="px-3 py-1.5 text-right">Potongan</th></tr></thead>
+        <tbody className={rowClass}>
+          {tiers.map((m, i) => (
+            <tr key={i}><td className="px-3 py-1.5">{isTraining ? 'Semua hari' : `Hari ke-${i + 1}`}{!isTraining && tiers.length > 1 && i === tiers.length - 1 ? ' dst (mentok)' : ''}</td><td className="px-3 py-1.5">{fmtMultiplier(m)}</td><td className="px-3 py-1.5 text-right font-medium">{fmtRp(Math.round(dailyRate * m))}</td></tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  )
 }
 
 function fmtDateShort(d: string) {
@@ -29,10 +69,16 @@ function fmtDateShort(d: string) {
 
 // Kartu rincian aturan + sumber angka, dipakai untuk tampilan diri sendiri (karyawan) maupun
 // modal detail per-orang (Owner/HR) — supaya rumus & angkanya selalu identik di kedua tempat.
-function RateCard({ label, base, pos, meal, special, dailyRate, overtimeRate, overtimeEligible, lateRate, isTraining }: {
+function RateCard({ label, base, pos, meal, special, dailyRate, overtimeEligible, isTraining, rules }: {
   label?: string; base: number; pos: number; meal: number; special: number
-  dailyRate: number; overtimeRate: number; overtimeEligible: boolean; lateRate: number; isTraining?: boolean
+  dailyRate: number; overtimeEligible: boolean; isTraining?: boolean; rules: PayrollRules
 }) {
+  const training = isTraining === true
+  const flat = [rules.training_multiplier]
+  const izinTiers = training ? flat : buildMultipliers(rules.izin_start, rules.izin_step, rules.izin_max)
+  const suddenTiers = training ? flat : buildMultipliers(rules.sudden_start, rules.sudden_step, rules.sudden_max)
+  const alphaTiers = training ? flat : buildMultipliers(rules.alpha_start, rules.alpha_step, rules.alpha_max)
+  const sickLine = (m: number) => m > 0 ? <strong>{fmtRp(Math.round(dailyRate * m))}/hari ({fmtMultiplier(m)})</strong> : <strong className="text-green-600">Gratis</strong>
   return (
     <div className="space-y-5">
       <div className="bg-blue-50 border border-blue-200 rounded-lg p-3 text-sm">
@@ -46,53 +92,40 @@ function RateCard({ label, base, pos, meal, special, dailyRate, overtimeRate, ov
 
       {isTraining && (
         <div className="bg-amber-50 border-2 border-amber-300 rounded-lg p-3 text-sm">
-          <p className="font-bold text-amber-800">🔰 Status: Training — potongan Izin/Sakit-tanpa-surat &amp; Alpha FLAT, tidak eskalasi</p>
-          <p className="text-amber-700 mt-1">Karyawan training dipotong <strong>{fmtRp(dailyRate)}/hari (1×)</strong> untuk Izin/Sakit-tanpa-surat maupun Alpha, kejadian ke berapa pun — tidak naik bertahap seperti karyawan permanent (yang bisa sampai 2× untuk Izin dan 3× untuk Alpha).</p>
+          <p className="font-bold text-amber-800">🔰 Status: Training — potongan Izin/Sakit-tanpa-surat, Izin Mendadak &amp; Alpha FLAT, tidak eskalasi</p>
+          <p className="text-amber-700 mt-1">Karyawan training dipotong <strong>{fmtRp(Math.round(dailyRate * rules.training_multiplier))}/hari ({fmtMultiplier(rules.training_multiplier)})</strong>, hari ke berapa pun — tidak naik bertahap seperti karyawan permanent.</p>
         </div>
       )}
 
       <div>
-        <p className="text-sm font-semibold text-orange-700 mb-2">Izin Duka / Periksa-Keperluan / Sakit Tanpa Surat — {isTraining ? 'flat, tidak eskalasi (training)' : 'per kejadian, reset tiap periode'}</p>
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm border-collapse">
-            <thead><tr className="bg-orange-50 text-orange-800"><th className="px-3 py-1.5 text-left">Kejadian</th><th className="px-3 py-1.5 text-left">Pengali</th><th className="px-3 py-1.5 text-right">Potongan</th></tr></thead>
-            <tbody className="divide-y divide-orange-100">
-              {(isTraining ? TRAINING_FLAT_MULTIPLIER : IZIN_GROUP_MULTIPLIERS).map((m, i) => (
-                <tr key={i}><td className="px-3 py-1.5">{isTraining ? 'Semua kejadian' : `Ke-${i + 1}`}{!isTraining && i === IZIN_GROUP_MULTIPLIERS.length - 1 ? ' (mentok)' : ''}</td><td className="px-3 py-1.5">{m}×</td><td className="px-3 py-1.5 text-right font-medium">{fmtRp(Math.round(dailyRate * m))}</td></tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <p className="text-sm font-semibold text-orange-700 mb-2">Izin Duka / Periksa-Keperluan / Sakit Tanpa Surat — {training ? 'flat, tidak eskalasi (training)' : 'naik per hari, reset tiap periode'}</p>
+        <MultiplierTable tiers={izinTiers} dailyRate={dailyRate} isTraining={training} head="bg-orange-50 text-orange-800" rowClass="divide-y divide-orange-100" />
       </div>
 
       <div>
-        <p className="text-sm font-semibold text-red-700 mb-2">Alpha (termasuk hari kosong tanpa keterangan di luar kuota) — {isTraining ? 'flat, tidak eskalasi (training)' : 'per kejadian, reset tiap periode'}</p>
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm border-collapse">
-            <thead><tr className="bg-red-50 text-red-800"><th className="px-3 py-1.5 text-left">Kejadian</th><th className="px-3 py-1.5 text-left">Pengali</th><th className="px-3 py-1.5 text-right">Potongan</th></tr></thead>
-            <tbody className="divide-y divide-red-100">
-              {(isTraining ? TRAINING_FLAT_MULTIPLIER : ALPHA_GROUP_MULTIPLIERS).map((m, i) => (
-                <tr key={i}><td className="px-3 py-1.5">{isTraining ? 'Semua kejadian' : `Ke-${i + 1}`}{!isTraining && i === ALPHA_GROUP_MULTIPLIERS.length - 1 ? ' (mentok)' : ''}</td><td className="px-3 py-1.5">{m}×</td><td className="px-3 py-1.5 text-right font-medium">{fmtRp(Math.round(dailyRate * m))}</td></tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <p className="text-sm font-semibold text-orange-800 mb-2">Izin Mendadak (tanpa H-2) — {training ? 'flat, tidak eskalasi (training)' : 'naik per hari, hitungan sendiri'}</p>
+        <MultiplierTable tiers={suddenTiers} dailyRate={dailyRate} isTraining={training} head="bg-orange-50 text-orange-900" rowClass="divide-y divide-orange-100" />
       </div>
 
       <div>
-        <p className="text-sm font-semibold text-blue-700 mb-2">Sakit Dengan Surat Dokter — per hari berturut (bukan per kejadian)</p>
+        <p className="text-sm font-semibold text-red-700 mb-2">Alpha (termasuk hari kosong tanpa keterangan di luar kuota) — {training ? 'flat, tidak eskalasi (training)' : 'naik per hari, hitungan sendiri'}</p>
+        <MultiplierTable tiers={alphaTiers} dailyRate={dailyRate} isTraining={training} head="bg-red-50 text-red-800" rowClass="divide-y divide-red-100" />
+      </div>
+
+      <div>
+        <p className="text-sm font-semibold text-blue-700 mb-2">Sakit Dengan Surat Dokter — per hari dalam periode (di luar jatah libur)</p>
         <div className="text-sm bg-slate-50 rounded-lg p-3 space-y-1">
-          <p>Hari ke-1: <strong className="text-green-600">Gratis</strong></p>
-          <p>Hari ke-2 &amp; ke-3: <strong>{fmtRp(Math.round(dailyRate * 0.5))}/hari</strong> (0.5×)</p>
-          <p>Hari ke-4 dst: <strong>{fmtRp(dailyRate)}/hari</strong> (1×)</p>
+          <p>Hari ke-1: {sickLine(rules.sick_doc_day1)}</p>
+          <p>Hari ke-2 &amp; ke-3: {sickLine(rules.sick_doc_day2_3)}</p>
+          <p>Hari ke-4 dst: {sickLine(rules.sick_doc_day4_plus)}</p>
         </div>
       </div>
 
       <div>
         <p className="text-sm font-semibold text-slate-700 mb-2">Terlambat &amp; Lembur</p>
         <div className="text-sm bg-slate-50 rounded-lg p-3 space-y-1">
-          <p>Terlambat: <strong>{fmtRp(lateRate)}/menit</strong> — tarif sama untuk semua staff{label ? ' (toleransi 5 menit khusus absen QR — HR/Owner saja)' : ''}</p>
-          <p>Lembur: <strong>{fmtRp(overtimeRate)}/jam</strong>
+          <p>Terlambat: <strong>{fmtRp(rules.late_penalty_per_minute)}/menit</strong> — tarif sama untuk semua staff{label ? ' (toleransi 5 menit khusus absen QR — HR/Owner saja)' : ''}</p>
+          <p>Lembur: <strong>{fmtRp(rules.overtime_rate_per_hour)}/jam</strong>
             {overtimeEligible
               ? <span className="text-green-600"> — berlaku untuk penempatan ini</span>
               : <span className="text-slate-400"> — TIDAK berlaku untuk penempatan ini (Team Gudang / dinonaktifkan khusus)</span>}
@@ -125,19 +158,44 @@ function EscalatingStatus({ title, result, colorClass }: { title: string; result
   )
 }
 
+function PeriodStatus({ absence }: { absence: AbsenceResult }) {
+  const a = absence
+  const liburParts = [
+    a.liburFromRoster > 0 ? `${a.liburFromRoster} libur terjadwal` : '',
+    a.liburFromLeave > 0 ? `${a.liburFromLeave} cuti` : '',
+    a.liburFromIzin > 0 ? `${a.liburFromIzin} izin/sakit` : '',
+    a.liburFromSickDoc > 0 ? `${a.liburFromSickDoc} sakit+surat` : '',
+    a.liburFromKosong > 0 ? `${a.liburFromKosong} hari kosong` : '',
+  ].filter(Boolean)
+  return (
+    <div className="space-y-3">
+      <p className="text-sm text-slate-600">
+        Jatah libur terpakai: <strong>{a.liburUsedDays}/{a.liburQuota} hari</strong>{liburParts.length > 0 ? ` (${liburParts.join(' + ')})` : ''}.
+        {' '}Hari izin/sakit yang masih masuk jatah ini <strong>tidak dipotong</strong>.
+      </p>
+      <EscalatingStatus title="Izin/Sakit Tanpa Surat" result={a.izinGroup} colorClass="text-orange-600" />
+      <EscalatingStatus title="Alpha" result={a.alphaGroup} colorClass="text-red-600" />
+      {a.suddenPermissionGroup.blocks.length > 0 && <EscalatingStatus title="Izin Mendadak" result={a.suddenPermissionGroup} colorClass="text-orange-700" />}
+      {a.sickDays > 0 && <p className="text-sm text-blue-600">Sakit Dengan Surat (di luar jatah libur): {a.sickDays} hari → {fmtRp(a.sickDed)}</p>}
+      {a.adminFeeTotal > 0 && <p className="text-sm text-slate-600">Denda Lupa Absen Masuk/Pulang: {fmtRp(a.adminFeeTotal)}</p>}
+      {a.liburDisciplineFeeTotal > 0 && <p className="text-sm text-slate-600">Denda Disiplin Pengajuan Libur: {fmtRp(a.liburDisciplineFeeTotal)}</p>}
+      <p className="text-sm font-semibold text-slate-800">Total potongan tidak hadir sejauh ini: {a.absentDed > 0 ? <span className="text-red-600">{fmtRp(a.absentDed)}</span> : 'Rp 0'}</p>
+      <p className="text-xs text-slate-400">Perkiraan sampai hari ini — angka final ada di slip gaji setelah periode selesai.</p>
+    </div>
+  )
+}
+
 export default function AturanPotonganPage() {
   const supabase = createClient()
   const router = useRouter()
 
   const [loading, setLoading] = useState(true)
   const [isAdmin, setIsAdmin] = useState(false)
-  const [lateRate, setLateRate] = useState(0)
+  const [rules, setRules] = useState<PayrollRules>(DEFAULT_PAYROLL_RULES)
 
   // Diri sendiri (karyawan)
   const [mySummary, setMySummary] = useState<SalarySummary | null>(null)
-  const [myIzin, setMyIzin] = useState<EscalatingResult>({ total: 0, blocks: [] })
-  const [myAlpha, setMyAlpha] = useState<EscalatingResult>({ total: 0, blocks: [] })
-  const [mySickDoc, setMySickDoc] = useState(0)
+  const [myAbsence, setMyAbsence] = useState<AbsenceResult | null>(null)
 
   // Semua karyawan (Owner/HR/Finance)
   const [rows, setRows] = useState<EmployeeRow[]>([])
@@ -154,8 +212,8 @@ export default function AturanPotonganPage() {
     const { data: userData } = await supabase.from('users').select('role, employee_id').eq('id', user.id).single()
     if (!userData) return
 
-    const { data: lateDef } = await supabase.from('salary_defaults').select('late_penalty_per_minute').limit(1).maybeSingle()
-    setLateRate(Number(lateDef?.late_penalty_per_minute ?? 0))
+    const periodRules = await fetchPayrollRules(supabase, period.start)
+    setRules(periodRules)
 
     // Mode "Preview Tampilan Karyawan" harus tetap tampil sebagai karyawan (bukan tabel semua
     // orang), dan datanya diganti ke Rahmat Saleh (contoh nyata) — bukan employee_id akun admin
@@ -165,31 +223,49 @@ export default function AturanPotonganPage() {
     const admin = realAdmin && !previewing
     setIsAdmin(admin)
 
-    if (admin) await fetchAllEmployees()
-    else if (previewing) await fetchPreviewStatus(PREVIEW_EMPLOYEE_ID)
-    else if (userData.employee_id) await fetchMyStatus(userData.employee_id)
+    if (admin) await fetchAllEmployees(periodRules)
+    else if (previewing) await fetchPreviewStatus(PREVIEW_EMPLOYEE_ID, periodRules)
+    else if (userData.employee_id) await fetchMyStatus(userData.employee_id, periodRules)
 
     setLoading(false)
   }
 
-  async function fetchMyStatus(empId: string) {
-    const [{ data: summary }, { data: atts }] = await Promise.all([
+  // Data mentah 1 karyawan untuk status periode berjalan -- query yang sama dengan slip gaji.
+  async function fetchOwnAbsenceSource(empId: string) {
+    const [{ data: emp }, { data: atts }, { data: roster }, { data: fees }, holidayDates] = await Promise.all([
+      supabase.from('employees').select('join_date, last_working_date, employee_type, flat_salary, libur_compensation_applicable').eq('id', empId).maybeSingle(),
+      supabase.from('attendances').select(ABSENCE_ATTENDANCE_COLUMNS).eq('employee_id', empId).gte('date', period.start).lte('date', period.end),
+      supabase.from('employee_roster').select('date').eq('employee_id', empId).eq('is_day_off', true).gte('date', period.start).lte('date', period.end),
+      supabase.from('roster_pick_requests').select('discipline_fee').eq('employee_id', empId).eq('period_start', period.start).in('status', DISCIPLINE_FEE_STATUSES),
+      fetchHolidayDates(supabase, period.start, period.end),
+    ])
+    return {
+      holidayDates,
+      emp: emp as EmployeeFlags | null,
+      atts: (atts || []) as AbsenceAttendance[],
+      rosterDates: (roster || []).map((r: any) => r.date as string),
+      fee: (fees || []).reduce((s: number, r: any) => s + Number(r.discipline_fee ?? 0), 0),
+    }
+  }
+
+  async function fetchMyStatus(empId: string, r: PayrollRules) {
+    const [{ data: summary }, src] = await Promise.all([
       supabase.rpc('get_my_salary_summary'),
-      supabase.from('attendances').select('date, status').eq('employee_id', empId).gte('date', period.start).lte('date', period.end),
+      fetchOwnAbsenceSource(empId),
     ])
     const s = (summary as SalarySummary[] | null)?.[0] ?? null
-    applyStatus(s, atts || [])
+    applyStatus(s, src, r)
   }
 
   // Dipakai admin saat Preview — get_my_salary_summary() RPC selalu mengembalikan data
   // pemanggil sendiri, jadi untuk lihat data Rahmat Saleh, admin (yang sudah punya akses baca
   // penuh lewat RLS owner/hr/finance) query tabel langsung, bukan lewat RPC.
-  async function fetchPreviewStatus(empId: string) {
-    const [{ data: emp }, { data: sc }, { data: atts }] = await Promise.all([
+  async function fetchPreviewStatus(empId: string, r: PayrollRules) {
+    const [{ data: emp }, { data: sc }, src] = await Promise.all([
       supabase.from('employees').select('overtime_applicable, employee_type, branches(name), departments(name)').eq('id', empId).single(),
       supabase.from('salary_components').select('base_salary, position_allowance, meal_allowance, special_allowance, overtime_rate_per_hour')
-        .eq('employee_id', empId).order('effective_date', { ascending: false }).limit(1).maybeSingle(),
-      supabase.from('attendances').select('date, status').eq('employee_id', empId).gte('date', period.start).lte('date', period.end),
+        .eq('employee_id', empId).lte('effective_date', period.end).order('effective_date', { ascending: false }).limit(1).maybeSingle(),
+      fetchOwnAbsenceSource(empId),
     ])
     const base = Number(sc?.base_salary ?? 0), pos = Number(sc?.position_allowance ?? 0)
     const meal = Number(sc?.meal_allowance ?? 0), special = Number(sc?.special_allowance ?? 0)
@@ -197,35 +273,34 @@ export default function AturanPotonganPage() {
     const deptName = (emp as any)?.departments?.name ?? null
     const s: SalarySummary = {
       base_salary: base, position_allowance: pos, meal_allowance: meal, special_allowance: special,
-      daily_rate: dailyRate, overtime_rate_per_hour: Number(sc?.overtime_rate_per_hour ?? 0),
+      daily_rate: dailyRate, overtime_rate_per_hour: r.overtime_rate_per_hour,
       overtime_eligible: (emp as any)?.overtime_applicable !== false && deptName !== 'Team Gudang',
       branch_name: (emp as any)?.branches?.name ?? null, department_name: deptName,
       employee_type: (emp as any)?.employee_type ?? null,
     }
-    applyStatus(s, atts || [])
+    applyStatus(s, src, r)
   }
 
-  function applyStatus(s: SalarySummary | null, atts: { date: string; status: string }[]) {
+  function applyStatus(s: SalarySummary | null, src: Awaited<ReturnType<typeof fetchOwnAbsenceSource>>, r: PayrollRules) {
     setMySummary(s)
-    const dailyRate = s?.daily_rate ?? 0
-    // Training tidak eskalasi -- flat 1x gaji harian per hari (kebijakan eksplisit).
-    const isTraining = s?.employee_type === 'training'
-    const izinDates = atts.filter(a => a.status === 'sick' || a.status === 'permission').map(a => a.date)
-    const alphaDates = atts.filter(a => a.status === 'absent').map(a => a.date)
-    setMyIzin(calcEscalatingDeduction(izinDates, dailyRate, isTraining ? TRAINING_FLAT_MULTIPLIER : IZIN_GROUP_MULTIPLIERS))
-    setMyAlpha(calcEscalatingDeduction(alphaDates, dailyRate, isTraining ? TRAINING_FLAT_MULTIPLIER : ALPHA_GROUP_MULTIPLIERS))
-    setMySickDoc(atts.filter(a => a.status === 'sick_doc').length)
+    // employees_read_self cuma untuk role 'employee' -- role lain jatuh ke employee_type dari RPC.
+    const emp: EmployeeFlags = src.emp ?? { join_date: null, employee_type: s?.employee_type ?? null, flat_salary: null, libur_compensation_applicable: null }
+    setMyAbsence(absenceForPeriod(period, s?.daily_rate ?? 0, emp, src.atts, src.rosterDates, src.fee, src.holidayDates, r))
   }
 
-  async function fetchAllEmployees() {
-    const [{ data: emps }, { data: scAll }, { data: attAll }] = await Promise.all([
+  async function fetchAllEmployees(r: PayrollRules) {
+    const [{ data: emps }, { data: scAll }, { data: attAll }, { data: rosterAll }, { data: feeAll }, holidayDates] = await Promise.all([
       supabase.from('employees')
-        .select('id, full_name, employee_code, overtime_applicable, employee_type, branches(name), departments(name)')
+        .select('id, full_name, employee_code, overtime_applicable, employee_type, join_date, last_working_date, flat_salary, libur_compensation_applicable, branches(name), departments(name)')
         .eq('is_active', true).order('full_name'),
       supabase.from('salary_components')
         .select('employee_id, base_salary, position_allowance, meal_allowance, special_allowance, overtime_rate_per_hour, effective_date')
+        .lte('effective_date', period.end)
         .order('effective_date', { ascending: false }),
-      supabase.from('attendances').select('employee_id, date, status').gte('date', period.start).lte('date', period.end),
+      supabase.from('attendances').select('employee_id, ' + ABSENCE_ATTENDANCE_COLUMNS).gte('date', period.start).lte('date', period.end),
+      supabase.from('employee_roster').select('employee_id, date').eq('is_day_off', true).gte('date', period.start).lte('date', period.end),
+      supabase.from('roster_pick_requests').select('employee_id, discipline_fee').eq('period_start', period.start).in('status', DISCIPLINE_FEE_STATUSES),
+      fetchHolidayDates(supabase, period.start, period.end),
     ])
 
     const scMap = new Map<string, { base: number; pos: number; meal: number; special: number; ot: number }>()
@@ -234,23 +309,26 @@ export default function AturanPotonganPage() {
         scMap.set(sc.employee_id, {
           base: Number(sc.base_salary ?? 0), pos: Number(sc.position_allowance ?? 0),
           meal: Number(sc.meal_allowance ?? 0), special: Number(sc.special_allowance ?? 0),
-          ot: Number(sc.overtime_rate_per_hour ?? 0),
+          ot: r.overtime_rate_per_hour,
         })
       }
     })
-    const attByEmp = new Map<string, { date: string; status: string }[]>()
+    const attByEmp = new Map<string, AbsenceAttendance[]>()
     ;(attAll || []).forEach((a: any) => {
       if (!attByEmp.has(a.employee_id)) attByEmp.set(a.employee_id, [])
       attByEmp.get(a.employee_id)!.push(a)
     })
+    const rosterByEmp = new Map<string, string[]>()
+    ;(rosterAll || []).forEach((r: any) => {
+      if (!rosterByEmp.has(r.employee_id)) rosterByEmp.set(r.employee_id, [])
+      rosterByEmp.get(r.employee_id)!.push(r.date)
+    })
+    const feeByEmp = new Map<string, number>()
+    ;(feeAll || []).forEach((r: any) => feeByEmp.set(r.employee_id, (feeByEmp.get(r.employee_id) ?? 0) + Number(r.discipline_fee ?? 0)))
 
     const result: EmployeeRow[] = (emps || []).map((e: any) => {
       const sc = scMap.get(e.id) ?? { base: 0, pos: 0, meal: 0, special: 0, ot: 0 }
       const dailyRate = Math.round((sc.base + sc.pos + sc.meal + sc.special) / 26)
-      const atts = attByEmp.get(e.id) || []
-      const izinDates = atts.filter(a => a.status === 'sick' || a.status === 'permission').map(a => a.date)
-      const alphaDates = atts.filter(a => a.status === 'absent').map(a => a.date)
-      const sickDocDays = atts.filter(a => a.status === 'sick_doc').length
       const deptName = e.departments?.name ?? null
       const isTraining = e.employee_type === 'training'
       return {
@@ -259,9 +337,7 @@ export default function AturanPotonganPage() {
         base_salary: sc.base, position_allowance: sc.pos, meal_allowance: sc.meal, special_allowance: sc.special,
         dailyRate, overtimeRate: sc.ot, overtimeEligible: e.overtime_applicable !== false && deptName !== 'Team Gudang',
         isTraining,
-        izin: calcEscalatingDeduction(izinDates, dailyRate, isTraining ? TRAINING_FLAT_MULTIPLIER : IZIN_GROUP_MULTIPLIERS),
-        alpha: calcEscalatingDeduction(alphaDates, dailyRate, isTraining ? TRAINING_FLAT_MULTIPLIER : ALPHA_GROUP_MULTIPLIERS),
-        sickDocDays,
+        absence: absenceForPeriod(period, dailyRate, e, attByEmp.get(e.id) || [], rosterByEmp.get(e.id) || [], feeByEmp.get(e.id) ?? 0, holidayDates, r),
       }
     })
     setRows(result)
@@ -284,14 +360,12 @@ export default function AturanPotonganPage() {
             <>
               <RateCard
                 base={mySummary.base_salary} pos={mySummary.position_allowance} meal={mySummary.meal_allowance} special={mySummary.special_allowance}
-                dailyRate={mySummary.daily_rate} overtimeRate={mySummary.overtime_rate_per_hour} overtimeEligible={mySummary.overtime_eligible} lateRate={lateRate}
+                dailyRate={mySummary.daily_rate} overtimeEligible={mySummary.overtime_eligible} rules={rules}
                 isTraining={mySummary.employee_type === 'training'}
               />
               <div className="pt-4 border-t border-slate-100 space-y-3">
                 <p className="text-sm font-semibold text-slate-800">Status Periode Ini</p>
-                <EscalatingStatus title="Izin/Sakit Tanpa Surat" result={myIzin} colorClass="text-orange-600" />
-                <EscalatingStatus title="Alpha" result={myAlpha} colorClass="text-red-600" />
-                {mySickDoc > 0 && <p className="text-sm text-blue-600">Sakit Dengan Surat: {mySickDoc} hari periode ini.</p>}
+                {myAbsence && <PeriodStatus absence={myAbsence} />}
               </div>
             </>
           ) : (
@@ -331,13 +405,13 @@ export default function AturanPotonganPage() {
                         </td>
                         <td className="px-4 py-3 text-right font-medium text-slate-700">{r.dailyRate > 0 ? fmtRp(r.dailyRate) : <span className="text-red-400 text-xs italic">Belum diatur</span>}</td>
                         <td className="px-4 py-3 text-center">
-                          {r.izin.blocks.length > 0 ? <span className="px-2 py-0.5 rounded-full bg-orange-100 text-orange-700 text-xs font-medium">{r.izin.blocks.length}×</span> : <span className="text-slate-300">—</span>}
+                          {r.absence.izinGroup.blocks.length > 0 ? <span className="px-2 py-0.5 rounded-full bg-orange-100 text-orange-700 text-xs font-medium">{r.absence.izinGroup.blocks.length}×</span> : <span className="text-slate-300">—</span>}
                         </td>
                         <td className="px-4 py-3 text-center">
-                          {r.alpha.blocks.length > 0 ? <span className="px-2 py-0.5 rounded-full bg-red-100 text-red-700 text-xs font-medium">{r.alpha.blocks.length}×</span> : <span className="text-slate-300">—</span>}
+                          {r.absence.alphaGroup.blocks.length > 0 ? <span className="px-2 py-0.5 rounded-full bg-red-100 text-red-700 text-xs font-medium">{r.absence.alphaGroup.blocks.length}×</span> : <span className="text-slate-300">—</span>}
                         </td>
                         <td className="px-4 py-3 text-right font-medium text-red-500">
-                          {(r.izin.total + r.alpha.total) > 0 ? fmtRp(r.izin.total + r.alpha.total) : <span className="text-slate-300">—</span>}
+                          {r.absence.absentDed > 0 ? fmtRp(r.absence.absentDed) : <span className="text-slate-300">—</span>}
                         </td>
                         <td className="px-4 py-3 text-center">
                           <button onClick={() => setDetailRow(r)} className="text-xs text-blue-600 hover:underline font-medium">Lihat Detail</button>
@@ -366,14 +440,12 @@ export default function AturanPotonganPage() {
               <RateCard
                 label={detailRow.full_name}
                 base={detailRow.base_salary} pos={detailRow.position_allowance} meal={detailRow.meal_allowance} special={detailRow.special_allowance}
-                dailyRate={detailRow.dailyRate} overtimeRate={detailRow.overtimeRate} overtimeEligible={detailRow.overtimeEligible} lateRate={lateRate}
+                dailyRate={detailRow.dailyRate} overtimeEligible={detailRow.overtimeEligible} rules={rules}
                 isTraining={detailRow.isTraining}
               />
               <div className="pt-4 mt-4 border-t border-slate-100 space-y-3">
                 <p className="text-sm font-semibold text-slate-800">Status Periode Ini</p>
-                <EscalatingStatus title="Izin/Sakit Tanpa Surat" result={detailRow.izin} colorClass="text-orange-600" />
-                <EscalatingStatus title="Alpha" result={detailRow.alpha} colorClass="text-red-600" />
-                {detailRow.sickDocDays > 0 && <p className="text-sm text-blue-600">Sakit Dengan Surat: {detailRow.sickDocDays} hari periode ini.</p>}
+                <PeriodStatus absence={detailRow.absence} />
               </div>
             </div>
           </div>
