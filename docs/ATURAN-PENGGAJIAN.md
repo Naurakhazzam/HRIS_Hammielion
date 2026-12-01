@@ -7,7 +7,7 @@ Satu sumber aturan tertulis untuk slip gaji staff (permanent & training). Rumusn
 | Potongan tidak hadir, jatah libur, kompensasi libur | `lib/payrollAbsence.ts` → `calcAbsence()` |
 | **Angka** potongan, telat, lembur (per periode) | Tabel `payroll_rules` → `lib/payrollRules.ts`, diatur di menu **Penggajian → Setup Gaji & Tarif → Potongan & Lembur** |
 | Rumus eskalasi, tanggal aturan baru | `lib/escalatingDeduction.ts` |
-| Toleransi telat absen QR | `lib/lateTolerance.ts` |
+| Toleransi telat (semua sumber absen, tidak diumumkan) | `lib/lateTolerance.ts` |
 | Gaji bersih | `calcNet()` di `app/(dashboard)/penggajian/bulanan/page.tsx` dan `recalc_payroll_totals()` di DB |
 
 **Kalau aturan berubah, ubah dokumen ini dan kodenya bersamaan.** Halaman lain (Ringkasan Gaji,
@@ -88,8 +88,11 @@ Untuk karyawan permanent, periode yang berakhir **mulai 26 Sep 2026**. Angka di 
 ## 4. Telat & lembur
 
 - Telat = menit × tarif universal (`salary_defaults.late_penalty_per_minute`).
-- *(Internal, tidak ditampilkan ke karyawan)* Absen QR: telat ≤ 5 menit tidak dipotong. Toleransi
-  yang sama dipakai KPI Tepat Waktu.
+- *(Internal, tidak ditampilkan ke karyawan)* Telat ≤ 10 menit tidak dipotong, berlaku untuk semua
+  orang dan semua sumber absen (QR, fingerprint, manual) -- keputusan Owner, 1 Desember 2026, naik
+  dari 5 menit yang sebelumnya cuma berlaku untuk absen QR. **Belum disamakan** di KPI Tepat Waktu:
+  `get_employee_attendance_kpi` (migrasi 109) masih hardcode 5 menit & khusus QR langsung di SQL,
+  belum dipindah ke satu sumber yang sama dengan `lib/lateTolerance.ts`.
 - Klarifikasi telat > 30 menit yang disetujui HR → `late_minutes` hari itu jadi 0 (gaji & KPI).
 - Lembur hanya dari hari yang divalidasi di checklist slip (cocok surat lembur ter-ACC), jam
   dibulatkan ke bawah per jam penuh.
