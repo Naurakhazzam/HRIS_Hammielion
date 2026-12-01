@@ -2440,6 +2440,21 @@ Ditemukan saat memeriksa struktur database untuk dokumen v3. Policy `users_updat
 
 ---
 
+### 150. Toleransi Telat: 5 → 10 Menit, Berlaku Semua Sumber Absen
+
+**Masalah:** `lib/lateTolerance.ts` hanya mentoleransi telat ≤5 menit untuk absen bersumber `qr` (awalnya dibuat sebagai antisipasi HP lemot saat scan). Padahal kebijakan Owner (lihat Aturan Potongan Gaji) adalah toleransi telat berlaku untuk **semua orang**, bukan cuma yang absen QR — absen fingerprint/manual yang telat 1 menit saja langsung kena potong penuh.
+
+**Perubahan (12 Desember 2026, keputusan Owner):**
+- Ambang toleransi dinaikkan dari 5 menit → **10 menit**.
+- Toleransi sekarang berlaku untuk **semua sumber absen** (qr, fingerprint, manual), bukan cuma QR. `chargeableLateMinutes`/`isLateTolerated` tidak lagi memeriksa `source`.
+- Tidak mengubah apa yang ditampilkan ke karyawan (tetap tidak diumumkan nominal ambangnya di luar slip gaji).
+
+| File | Perubahan |
+|---|---|
+| `lib/lateTolerance.ts` | `QR_LATE_TOLERANCE_MINUTES` (5, khusus qr) → `LATE_TOLERANCE_MINUTES` (10, semua sumber) |
+
+---
+
 ### Masih Tertunda (per 2026-10-09)
 
 - **Setelah semua staf refresh aplikasi:** aktifkan di server kewajiban foto bukti transfer & tanggal jatuh tempo untuk antar sendiri (saat ini baru dicek di tampilan).
