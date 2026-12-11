@@ -90,6 +90,19 @@ function LoginForm() {
           <p className="text-slate-500 text-sm mt-1">Sistem Informasi SDM (HRIS)</p>
         </div>
 
+        {/* Pengumuman pindah alamat — aplikasi lama sudah tidak dipakai karyawan */}
+        <div className="bg-amber-50 border border-amber-300 rounded-2xl p-5 mb-6 text-sm text-amber-900">
+          <p className="font-bold mb-1">📢 PENGUMUMAN</p>
+          <p>
+            Aplikasi ini sudah tidak dipakai lagi. Semua absen dan urusan karyawan lainnya sekarang
+            di{' '}
+            <a href="https://hris.hammielion.com" className="font-bold text-blue-700 underline">
+              hris.hammielion.com
+            </a>
+            . Belum bisa masuk? Hubungi HR Anda.
+          </p>
+        </div>
+
         {/* Card Login */}
         <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-8">
           <h2 className="text-lg font-semibold text-slate-700 mb-6">Masuk ke Akun Anda</h2>
